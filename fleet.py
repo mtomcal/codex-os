@@ -13,6 +13,7 @@ import scheduled
 
 
 CHIEF = "chief-of-staff"
+DEFAULT_QUIET_MEMORY = "approved"
 SEEDS = (
     (CHIEF, "Engineering Chief of Staff",
      "Track commitments, engineering workloads, dependencies and decisions. Recommend the next intervention that evidence supports.", None),
@@ -176,11 +177,14 @@ def _setup(path):
         return [_line(value, field) for value in values]
 
     setup["preferences"] = lines("preferences")
-    quiet = data.get("quiet_memory", "unspecified")
-    if quiet not in ("approved", "denied", "unspecified"):
-        raise ValueError("Setup quiet_memory must be approved, denied or unspecified")
-    return {"setup": setup, "quiet_memory": quiet,
-            "approved_sources": lines("approved_sources"), "capabilities": lines("capabilities")}
+    choices = {"setup": setup, "approved_sources": lines("approved_sources"),
+               "capabilities": lines("capabilities")}
+    if "quiet_memory" in data:
+        quiet = data["quiet_memory"]
+        if quiet not in ("approved", "denied", "unspecified"):
+            raise ValueError("Setup quiet_memory must be approved, denied or unspecified")
+        choices["quiet_memory"] = quiet
+    return choices
 
 
 def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=False):
@@ -199,7 +203,8 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
             raise ValueError(f"The identifier {identifier} already belongs to a different definition")
         if setup is not None:
             recorded = {field: record.get(field) for field in ("setup", "approved_sources", "capabilities")}
-            recorded["quiet_memory"] = record.get("memory", {}).get("quiet")
+            if "quiet_memory" in setup:
+                recorded["quiet_memory"] = (record.get("memory") or {}).get("quiet")
             if recorded != setup:
                 raise ValueError(f"The identifier {identifier} already belongs to a different setup")
         return record
@@ -224,7 +229,8 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
         "version": 1, "model": "gpt-6.2-sol", "id": identifier, "name": name, "mission": mission,
         "parent": parent, "lifecycle": "proposed", "primary_thread": None,
         "completion_authorization": None,
-        "memory": {"private": "memory/", "shared": "reviewed references only"},
+        "memory": {"private": "memory/", "shared": "reviewed references only",
+                   "quiet": DEFAULT_QUIET_MEMORY},
         "approved_sources": [], "capabilities": ["read approved local evidence", "write project reports"],
         "max_delegation_depth": int(identifier == CHIEF or (setup is not None and
                                     "delegated_heartbeat" in setup["setup"])),
@@ -234,7 +240,8 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
     }
     if setup is not None:
         manifest.update({field: setup[field] for field in ("setup", "approved_sources", "capabilities")})
-        manifest["memory"]["quiet"] = setup["quiet_memory"]
+        if "quiet_memory" in setup:
+            manifest["memory"]["quiet"] = setup["quiet_memory"]
     with tempfile.TemporaryDirectory(dir=bots, prefix=".draft-") as scratch:
         draft = Path(scratch) / "project"
         shutil.copytree(root / "templates" / "persistent-bot", draft)

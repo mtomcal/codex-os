@@ -75,7 +75,7 @@ def recover(db, args, bot):
         schedule = {"revision": revision, "bound": binding is not None}
     quiet_memory = None
     if ledger.quiet_memory_approved(manifest):
-        quiet_memory = ("Save durable corrections, preferences, and verified lessons as soon as supported "
+        quiet_memory = ("Save durable preferences, verified facts and corrections, and verified lessons as soon as supported "
                         "during the current turn. Follow the same-turn private memory workflow in "
                         "../../docs/ledger.md#save-private-memory-during-an-ordinary-turn.")
     return {"bot": manifest, "startup": startup, "preferences": ledger.preferences(db),

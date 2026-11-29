@@ -780,12 +780,17 @@ async function check() {
         timezone: "America/Phoenix",
     };
     const routines = [{id: "heartbeat", mode: "scheduled", skills: ["heartbeat"], schedule: heartbeat}];
-    const confirmed = {...choices, ...scope, quiet_memory: "approved", heartbeat, routines};
+    const guidedSetup = {...choices, ...scope, heartbeat, routines};
+    const confirmed = {...guidedSetup, quiet_memory: "approved"};
     const saveSetup = setup => writeFileSync(setupFile, JSON.stringify(setup));
     saveSetup(confirmed);
     const trial = scenario("delivery-tracker", setupFile);
     const retry = [...createArgs("delivery-tracker"), "--setup", setupFile];
     trial.proposed();
+    const fleetRecords = cli("fleet-list");
+    for (const id of ["chief-of-staff", "memory-lab"]) {
+        assert.equal(fleetRecords.find(record => record.id === id).memory.quiet, "approved");
+    }
     assert.deepEqual(cli(...retry), trial.manifest());
     assert.deepEqual(trial.manifest().setup, {...choices, heartbeat, routines});
     assert.deepEqual(trial.manifest().routines.find(routine => routine.id === "heartbeat"), {
@@ -831,7 +836,7 @@ async function check() {
     assert.deepEqual(cli(...createArgs("manual-only"), "--setup", setupFile), manual.manifest());
     saveSetup({...manualSetup, routines: [{id: "reflect", mode: "manual"}]});
     const manualRoutine = scenario("manual-routine", setupFile);
-    saveSetup(choices);
+    saveSetup({...choices, quiet_memory: "unspecified"});
     const unspecified = scenario("unspecified-memory", setupFile);
     assert.equal(Object.hasOwn(unspecified.manifest().setup, "heartbeat"), false);
     assert.equal(unspecified.manifest().routines.find(routine => routine.id === "heartbeat").proposed_cadence,
@@ -839,6 +844,26 @@ async function check() {
     assert.equal(unspecified.manifest().memory.quiet, "unspecified");
     assert.deepEqual(unspecified.manifest().capabilities, []);
     assert.deepEqual(unspecified.manifest().approved_sources, []);
+    const legacy = scenario("legacy-missing-memory", setupFile);
+    const legacyManifest = legacy.manifest();
+    delete legacyManifest.memory.quiet;
+    legacy.saveManifest(legacyManifest);
+    saveSetup(choices);
+    const legacyDirect = scenario("legacy-direct");
+    const legacyDirectManifest = legacyDirect.manifest();
+    delete legacyDirectManifest.memory.quiet;
+    legacyDirect.saveManifest(legacyDirectManifest);
+    assert.deepEqual(cli(...createArgs("legacy-direct")), legacyDirectManifest);
+    for (const [id, saved] of [
+        ["unspecified-memory", unspecified.manifest()],
+        ["legacy-missing-memory", legacyManifest],
+    ]) {
+        assert.deepEqual(cli(...createArgs(id), "--setup", setupFile), saved);
+        assert.deepEqual(cli(...createArgs(id)), saved);
+    }
+    saveSetup(guidedSetup);
+    assert.deepEqual(cli(...createArgs("declined-memory"), "--setup", setupFile), denied.manifest());
+    assert.deepEqual(cli(...retry), trial.manifest());
     saveSetup({...choices, quiet_memory: true});
     invalidCLI([...createArgs("invalid-approval"), "--setup", setupFile], /quiet_memory must be approved, denied or unspecified/);
     saveSetup({...choices, heartbeat: {cadence: heartbeat.cadence}});
@@ -847,11 +872,12 @@ async function check() {
     invalidCLI([...createArgs("conflicting-plan"), "--setup", setupFile], /heartbeat must agree/);
     unlinkSync(setupFile);
 
-    for (const id of ["declined-memory", "unspecified-memory", "memory-lab"]) {
-        invalidCLI(["--bot", id, ...quietWrite], /Quiet memory requires explicit operator approval/);
+    for (const id of ["declined-memory", "unspecified-memory", "legacy-missing-memory", "legacy-direct"]) {
+        invalidCLI(["--bot", id, ...quietWrite], /Quiet memory requires memory\.quiet to be approved in bot\.json/);
         assert.deepEqual(cli("--bot", id, "memory", "list"), []);
     }
 
+    cli("--bot", "memory-lab", ...quietWrite);
     cli("--bot", "delivery-tracker", ...quietWrite);
     const preference = cli("--bot", "delivery-tracker", "memory", "preferences")[0];
     assert.equal(preference.content, "Use Phoenix time");
@@ -1056,6 +1082,9 @@ async function check() {
     assert.equal((await manual.run()).status, "ready");
     assert.equal((await manual.run()).status, "ready");
     assert.equal(manual.plan.launchCount, 1);
+    assert.equal(manual.manifest().memory.quiet, "approved");
+    cli("--bot", "manual-only", ...quietWrite);
+    assert.equal(cli("--bot", "manual-only", "memory", "preferences")[0].content, "Use Phoenix time");
     assert.equal((await unspecified.run()).status, "routine_setup_pending");
     writeFileSync(join(chief, "state/unspecified-memory-onboarding.json"),
         JSON.stringify({plan: {approval: "confirmed-no-routines", routines: []}}));

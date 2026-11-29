@@ -178,7 +178,7 @@ class Recovery(unittest.TestCase):
         setup = fleet / "setup.json"
         setup.write_text(json.dumps({
             "trigger": "Operator request", "result": "Recover current decisions",
-            "audience": "Operator", "approval": "Synthetic setup approval", "quiet_memory": "approved",
+            "audience": "Operator", "approval": "Synthetic setup approval",
             "routines": [{"id": "arrival", "mode": "event"}],
             "delegated_heartbeat": {"timezone": "UTC", "window": window, "scope": "Read fixture evidence"},
         }))
@@ -345,7 +345,7 @@ class Recovery(unittest.TestCase):
                 manifest_path.write_text(json.dumps(manifest))
                 rejected = run(*another, "--quiet")
                 self.assertNotEqual(rejected.returncode, 0)
-                self.assertIn("Quiet memory requires explicit operator approval", rejected.stderr)
+                self.assertIn("Quiet memory requires memory.quiet to be approved in bot.json", rejected.stderr)
                 self.assertEqual(cli("memory", "list", "--all", "--key", "voice"), history)
                 self.assertIsNone(recover()["quiet_memory"])
 
