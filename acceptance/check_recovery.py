@@ -13,7 +13,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = "11111111-1111-4111-8111-111111111111"
 WRONG_CHAT = "22222222-2222-4222-8222-222222222222"
-START = int(datetime(2026, 1, 1, 12, tzinfo=timezone.utc).timestamp())
 ENTRY = """
 import os, runpy, sys, ledger, scheduled
 clock = int(os.environ["RECOVERY_TEST_CLOCK"])
@@ -38,7 +37,8 @@ class Recovery(unittest.TestCase):
         shutil.copytree(ROOT / "templates", fleet / "templates")
         bot = fleet / "bots" / "briefing-test"
         chief = bot.with_name("chief-of-staff")
-        midnight = START - 5 * 3600
+        # Midnight in Phoenix on the fixture decision's due date.
+        midnight = int(datetime(2026, 1, 1, 7, tzinfo=timezone.utc).timestamp())
         clock = midnight
 
         def cli(*args, cwd=bot):
@@ -156,6 +156,8 @@ class Recovery(unittest.TestCase):
         shutil.copytree(ROOT / "templates", fleet / "templates")
         bot = fleet / "bots" / "recovery-test"
         chief = bot.with_name("chief-of-staff")
+        # Thursday at 16:00 in Phoenix, an hour before the weekday reflection.
+        start = int(datetime(2026, 1, 1, 23, tzinfo=timezone.utc).timestamp())
         day = 0
 
         def run(*args, cwd=bot):
@@ -163,7 +165,7 @@ class Recovery(unittest.TestCase):
                 [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), *args],
                 cwd=cwd, capture_output=True, text=True,
                 env={**os.environ, "PYTHONPATH": str(fleet),
-                     "RECOVERY_TEST_CLOCK": str(START + day * 86400)},
+                     "RECOVERY_TEST_CLOCK": str(start + day * 86400)},
             )
 
         def cli(*args, cwd=bot):
@@ -222,6 +224,33 @@ class Recovery(unittest.TestCase):
         self.assertEqual(initial["routine"]["contents"], "Original arrival instructions.\n")
         cli("state", "ack", "--chat", CHAT, "--revision", str(initial["revision"]))
 
+        # The operator corrects the preference in the same ordinary turn. No
+        # reflection, later turn, or second mutation can activate the correction.
+        evidence = "Synthetic operator correction at 16:00 Phoenix"
+        previous, = cli("memory", "list", "--all", "--key", "voice")
+        self.assertEqual(previous["content"], initial["preferences"][0]["content"])
+        correction = ("memory", "add", "voice", "Use daily summaries", "--category", "preference",
+                      "--source", "operator", "--evidence", evidence, "--replace", str(previous["rev"]))
+        saved = cli(*correction, "--quiet")
+        self.assertEqual(saved["status"], "active")
+
+        # Start the next turn with a fresh process and no conversation context.
+        # Recovery gets neither the initial answer nor the operator correction.
+        del initial, previous
+        after_loss = recover()
+        self.assertEqual(after_loss["preferences"], [
+            {"key": "voice", "content": "Use daily summaries", "source": "operator",
+             "evidence": evidence, "rev": saved["rev"]},
+        ])
+        self.assertIn("same-turn private memory workflow", after_loss["quiet_memory"])
+        initial_revision = after_loss["acknowledged"]
+        self.assertEqual(cli(*correction, "--quiet"), saved)
+        history = cli("memory", "list", "--all", "--key", "voice")
+        self.assertEqual([(row["content"], row["status"]) for row in history],
+                         [("Use daily summaries", "active"), ("Use weekly summaries", "archived")])
+        self.assertIn("memory revision conflict", run(*correction, "--quiet", "--confidence", "high").stderr)
+        self.assertEqual(cli("memory", "list", "--all", "--key", "voice"), history)
+
         day = 1
         receipts = {}
         for event, decision, receipt in (
@@ -244,10 +273,6 @@ class Recovery(unittest.TestCase):
         (bot / "USER.md").write_text("Use the current operator preference.\n")
         (bot / "MEMORY.md").write_text("Review current approval evidence.\n")
         routine.write_text("Updated arrival instructions.\n")
-        cli("memory", "add", "voice", "Use daily summaries", "--category", "preference",
-            "--source", "operator", "--evidence", "Synthetic new decision")
-        cli("memory", "resolve", "voice", "2", "--latest", "2",
-            "--source", "operator", "--evidence", "Synthetic new decision")
         cli("workload", "update", "release", "--revision", "2", "--state", "blocked",
             "--next-action", "Verify the authorization")
         cli("commitment", "update", "approval", "--revision", "1", "--state", "waiting")
@@ -261,7 +286,8 @@ class Recovery(unittest.TestCase):
         for filename in ("SOUL.md", "USER.md", "MEMORY.md"):
             self.assertEqual(current["startup"][filename], (bot / filename).read_text())
         self.assertEqual([(p["content"], p["evidence"]) for p in current["preferences"]],
-                         [("Use daily summaries", "Synthetic new decision")])
+                         [("Use daily summaries", evidence)])
+        self.assertEqual(current["quiet_memory"], after_loss["quiet_memory"])
         self.assertEqual(current["routine"]["contents"], "Updated arrival instructions.\n")
         self.assertNotEqual(current["schedule"]["revision"], revision)
         self.assertFalse(current["schedule"]["bound"])
@@ -269,7 +295,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(current["workloads"][0]["state"], "blocked")
         self.assertEqual(current["commitments"][0]["state"], "waiting")
         self.assertNotIn("STALE COMPACTION SUMMARY", json.dumps(current))
-        self.assertEqual(current["acknowledged"], initial["revision"])
+        self.assertEqual(current["acknowledged"], initial_revision)
         self.assertTrue({*receipts, "workload/release", "commitment/approval"} <=
                         {record["subject"] for record in current["pending"]})
 
@@ -304,6 +330,25 @@ class Recovery(unittest.TestCase):
         self.assertIsNone(last_page["next_after"])
         cli("state", "ack", "--chat", CHAT, "--revision", revision)
         self.assertEqual(recover()["pending"], [])
+
+        manifest_path = bot / "bot.json"
+        manifest = json.loads(manifest_path.read_text())
+        another = ("memory", "add", "voice", "Use monthly summaries", "--category", "preference",
+                   "--source", "operator", "--evidence", "Synthetic newer proposal",
+                   "--replace", str(saved["rev"]))
+        self.assertIn("requires --quiet", run(*another).stderr)
+        for quiet in ("denied", "unspecified", None):
+            with self.subTest(quiet=quiet):
+                if quiet is None:
+                    del manifest["memory"]["quiet"]
+                else:
+                    manifest["memory"]["quiet"] = quiet
+                manifest_path.write_text(json.dumps(manifest))
+                rejected = run(*another, "--quiet")
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("Quiet memory requires memory.quiet to be approved in bot.json", rejected.stderr)
+                self.assertEqual(cli("memory", "list", "--all", "--key", "voice"), history)
+                self.assertIsNone(recover()["quiet_memory"])
 
 
 if __name__ == "__main__":

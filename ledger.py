@@ -138,6 +138,8 @@ def commands(subparsers):
     add.add_argument("--category", choices=("fact", "lesson", "decision", "episode", "preference"), default="fact")
     add.add_argument("--confidence", choices=("low", "medium", "high"), default="medium")
     add.add_argument("--expires", type=instant)
+    add.add_argument("--replace", type=int, metavar="REV",
+                     help="With --quiet, replace the latest reviewed revision in one write")
     resolve = memory.add_parser("resolve", help="Select the supported version of a fact after evidence review")
     resolve.add_argument("key", type=identifier)
     resolve.add_argument("rev", type=int)
@@ -145,7 +147,7 @@ def commands(subparsers):
     resolve.add_argument("--source", type=prose, required=True)
     resolve.add_argument("--evidence", type=prose, required=True, help="Evidence used to resolve the contradiction")
     for operation in (add, resolve):
-        operation.add_argument("--quiet", action="store_true", help="Capture during an ordinary turn with operator opt-in")
+        operation.add_argument("--quiet", action="store_true", help="Capture during an ordinary turn when enabled in the manifest")
     fb = subparsers.add_parser("feedback")
     fb.add_argument("id", type=identifier)
     fb.add_argument("--subject", type=prose, required=True)
@@ -344,11 +346,19 @@ def memory_index(db=None):
     return "\n".join(lines)
 
 
+def quiet_memory_approved(manifest):
+    return (manifest.get("memory") or {}).get("quiet") == "approved"
+
+
 def memory(db, args, bot):
-    if getattr(args, "quiet", False):
+    replacement = getattr(args, "replace", None)
+    quiet = getattr(args, "quiet", False)
+    if replacement is not None and not quiet:
+        raise ValueError("Replacing reviewed memory requires --quiet")
+    if quiet:
         manifest = json.loads((bot / "bot.json").read_text(encoding="utf-8"))
-        if manifest.get("memory", {}).get("quiet") != "approved":
-            raise ValueError("Quiet memory requires explicit operator approval")
+        if not quiet_memory_approved(manifest):
+            raise ValueError("Quiet memory requires memory.quiet to be approved in bot.json")
         if args.action == "add" and args.category not in {"preference", "fact", "lesson"}:
             raise ValueError("Quiet memory captures preferences, facts and lessons")
     if args.action == "preferences":
@@ -375,14 +385,25 @@ def memory(db, args, bot):
     else:
         current = list(db.execute("SELECT * FROM ledger_memory WHERE key=? AND status!='archived'", (args.key,)))
         for row in current:
+            if replacement is not None and not (
+                row["status"] == "active" and row["supersedes"] == replacement and row["rev"] == latest
+            ):
+                continue
             if (row["content"], row["category"], row["source"], row["evidence"], row["confidence"], row["expires"]) == (
                     args.content, args.category, args.source, args.evidence, args.confidence, args.expires):
                 return dict(row)
-        matches = [row for row in current if row["content"] == args.content]
-        supersedes = max((row["rev"] for row in matches), default=None)
-        for match in matches:
-            db.execute("UPDATE ledger_memory SET status='archived' WHERE key=? AND rev=?", (args.key, match["rev"]))
-        conflict = any(row["content"] != args.content for row in current)
+        if replacement is not None:
+            if replacement != latest or not current:
+                raise ValueError("memory revision conflict; inspect current versions")
+            supersedes = latest
+            archived = current
+            conflict = False
+        else:
+            archived = [row for row in current if row["content"] == args.content]
+            supersedes = max((row["rev"] for row in archived), default=None)
+            conflict = any(row["content"] != args.content for row in current)
+        for row in archived:
+            db.execute("UPDATE ledger_memory SET status='archived' WHERE key=? AND rev=?", (args.key, row["rev"]))
         if conflict:
             db.execute("UPDATE ledger_memory SET status='disputed' WHERE key=? AND status!='archived'", (args.key,))
         data = dict(key=args.key, rev=latest+1, content=args.content, category=args.category, source=args.source,
