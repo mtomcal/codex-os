@@ -73,8 +73,13 @@ def recover(db, args, bot):
             (revision, args.chat),
         ).fetchone()
         schedule = {"revision": revision, "bound": binding is not None}
+    quiet_memory = None
+    if ledger.quiet_memory_approved(manifest):
+        quiet_memory = ("Save durable corrections, preferences, and verified lessons as soon as supported "
+                        "during the current turn. Follow the same-turn private memory workflow in "
+                        "../../docs/ledger.md#save-private-memory-during-an-ordinary-turn.")
     return {"bot": manifest, "startup": startup, "preferences": ledger.preferences(db),
-            "routine": routine, "schedule": schedule, **state}
+            "quiet_memory": quiet_memory, "routine": routine, "schedule": schedule, **state}
 
 
 def main(argv=None, root=ROOT):
