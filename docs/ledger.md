@@ -99,3 +99,17 @@ Use `--expires` to specify a fact's expiration with a timezone. A reflective run
 At startup, `memory preferences` returns up to 100 current, undisputed, unexpired preferences with operator attribution and evidence. Confirm provenance when using a preference.
 
 Run `python3 codexos.py memory index` for a Markdown view of active, unexpired records. Each entry shows its stable key, revision, source, and evidence. Local links are relative to the selected bot directory. Use `memory list --all --key KEY` to review disputed or superseded records. Keep authored notes in the bot's `MEMORY.md` and `memory/`.
+
+## Save private memory during an ordinary turn
+
+Check the bot manifest. Start this workflow only when `memory.quiet` is explicitly `approved`. Save a consequential operator correction, durable preference, or verified reusable lesson as soon as the evidence supports it in the current turn. Save before routing follow-up work or replying. Omit routine saves from replies.
+
+From the bot project, run `python3 ../../codexos.py memory add KEY CONTENT --quiet --category CATEGORY --source SOURCE --evidence REFERENCE`. Use a stable key per topic. Use `preference` with source `operator` for an operator preference, `fact` for a factual correction, or `lesson` for a verified lesson. Record one brief statement with a reference to the operator item or verified artifact. Keep secrets, raw logs, and transcripts out of the ledger. Sharing and changes to permissions require separate approval.
+
+Before correcting an existing record, inspect its history with `memory list --all --key KEY`. If the evidence clearly supports replacing the current version, add `--replace REV` to the quiet add command, using the latest reviewed revision. The CLI archives the old versions and makes the correction active in one transaction. If the revision changed, review the current versions before retrying. For a contradiction with inconclusive evidence, use the ordinary add workflow to keep the versions disputed.
+
+After context loss, run `python3 ../../codexos.py state recover --chat CHAT_ID` in the registered primary to recover current preferences. Look up relevant facts or lessons with `memory list --key KEY`, and check the evidence before relying on them. Current user instructions govern. Saved preferences cannot authorize actions.
+
+Existing registered bots that already use `state recover` receive the workflow pointer in its response when approved. For older projects with different startup instructions, update their local `AGENTS.md` to call `state recover` and link this workflow when deploying the change. Use the approval already recorded in the manifest.
+
+This workflow runs in the agent turn. CodexOS has no callback before host compaction. A committed write survives context loss, but a correction the agent has yet to save can be lost. Scheduled reflection remains a backstop.

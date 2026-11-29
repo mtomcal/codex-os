@@ -793,12 +793,9 @@ async function check() {
     });
     for (const [field, value] of Object.entries(scope)) assert.deepEqual(trial.manifest()[field], value);
     assert.equal(trial.manifest().memory.quiet, "approved");
-    assert.match(readFileSync(join(trial.project.path, "AGENTS.md"), "utf8"), /use its audience or voice/);
-    const instructions = readFileSync(join(trial.project.path, "MEMORY.md"), "utf8");
-    assert.match(instructions, /before the final reply/);
-    assert.match(instructions, /memory add KEY CONTENT --quiet/);
-    assert.match(instructions, /Omit routine saves from replies/);
-    assert.match(instructions, /denied, unspecified, or absent, skip quiet capture/);
+    const instructions = readFileSync(join(trial.project.path, "AGENTS.md"), "utf8");
+    assert.match(instructions, /use its audience or voice/);
+    assert.match(instructions, /same-turn private memory workflow/);
 
     saveSetup({...confirmed, quiet_memory: "denied"});
     const quietWrite = ["memory", "add", "review-time", "Use Phoenix time",
