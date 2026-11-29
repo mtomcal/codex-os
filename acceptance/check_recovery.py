@@ -13,8 +13,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = "11111111-1111-4111-8111-111111111111"
 WRONG_CHAT = "22222222-2222-4222-8222-222222222222"
-# Thursday at 16:00 in Phoenix, an hour before the weekday reflection.
-START = int(datetime(2026, 1, 1, 23, tzinfo=timezone.utc).timestamp())
 ENTRY = """
 import os, runpy, sys, ledger, scheduled
 clock = int(os.environ["RECOVERY_TEST_CLOCK"])
@@ -39,7 +37,8 @@ class Recovery(unittest.TestCase):
         shutil.copytree(ROOT / "templates", fleet / "templates")
         bot = fleet / "bots" / "briefing-test"
         chief = bot.with_name("chief-of-staff")
-        midnight = START - 5 * 3600
+        # Midnight in Phoenix on the fixture decision's due date.
+        midnight = int(datetime(2026, 1, 1, 7, tzinfo=timezone.utc).timestamp())
         clock = midnight
 
         def cli(*args, cwd=bot):
@@ -157,6 +156,8 @@ class Recovery(unittest.TestCase):
         shutil.copytree(ROOT / "templates", fleet / "templates")
         bot = fleet / "bots" / "recovery-test"
         chief = bot.with_name("chief-of-staff")
+        # Thursday at 16:00 in Phoenix, an hour before the weekday reflection.
+        start = int(datetime(2026, 1, 1, 23, tzinfo=timezone.utc).timestamp())
         day = 0
 
         def run(*args, cwd=bot):
@@ -164,7 +165,7 @@ class Recovery(unittest.TestCase):
                 [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), *args],
                 cwd=cwd, capture_output=True, text=True,
                 env={**os.environ, "PYTHONPATH": str(fleet),
-                     "RECOVERY_TEST_CLOCK": str(START + day * 86400)},
+                     "RECOVERY_TEST_CLOCK": str(start + day * 86400)},
             )
 
         def cli(*args, cwd=bot):
