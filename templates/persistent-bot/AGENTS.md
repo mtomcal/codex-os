@@ -16,7 +16,7 @@ In the registered primary chat, run `python3 ../../codexos.py state recover --ch
 
 Refresh before state-dependent actions. Review pending updates and use `state snapshot --chat CHAT_ID --after CURSOR --revision REVISION` for each continuation. Use the latest `next_after` for the cursor and the recovery revision for every page. After reconciling the last page, run `state ack --chat CHAT_ID --revision REVISION`. If the ledger rejects the revision, start again at recovery. For scheduled worker receipts, follow the review and delivery steps in `../../docs/fleet.md` under “Approve and verify one delegated heartbeat.” A scheduled wakeup runs the dispatcher alone. An occurrence worker uses the start and finish commands in its assignment.
 
-If the manifest explicitly approves quiet memory, follow the [same-turn private memory workflow](../../docs/ledger.md#save-private-memory-during-an-ordinary-turn) as soon as the evidence supports a durable operator correction or preference, or a reusable lesson. Save before routing follow-up work or giving the final reply.
+When the manifest has `memory.quiet` set to `approved`, follow the [same-turn private memory workflow](../../docs/ledger.md#save-private-memory-during-an-ordinary-turn) as soon as the evidence supports a durable preference, a verified fact or correction, or a verified reusable lesson. Save before routing follow-up work or giving the final reply.
 
 ## Route each request before starting work
 

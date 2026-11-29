@@ -147,7 +147,7 @@ def commands(subparsers):
     resolve.add_argument("--source", type=prose, required=True)
     resolve.add_argument("--evidence", type=prose, required=True, help="Evidence used to resolve the contradiction")
     for operation in (add, resolve):
-        operation.add_argument("--quiet", action="store_true", help="Capture during an ordinary turn with operator opt-in")
+        operation.add_argument("--quiet", action="store_true", help="Capture during an ordinary turn when enabled in the manifest")
     fb = subparsers.add_parser("feedback")
     fb.add_argument("id", type=identifier)
     fb.add_argument("--subject", type=prose, required=True)
@@ -358,7 +358,7 @@ def memory(db, args, bot):
     if quiet:
         manifest = json.loads((bot / "bot.json").read_text(encoding="utf-8"))
         if not quiet_memory_approved(manifest):
-            raise ValueError("Quiet memory requires explicit operator approval")
+            raise ValueError("Quiet memory requires memory.quiet to be approved in bot.json")
         if args.action == "add" and args.category not in {"preference", "fact", "lesson"}:
             raise ValueError("Quiet memory captures preferences, facts and lessons")
     if args.action == "preferences":

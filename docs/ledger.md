@@ -102,9 +102,9 @@ Run `python3 codexos.py memory index` for a Markdown view of active, unexpired r
 
 ## Save private memory during an ordinary turn
 
-Check the bot manifest. Start this workflow only when `memory.quiet` is explicitly `approved`. Save a consequential operator correction, durable preference, or verified reusable lesson as soon as the evidence supports it in the current turn. Save before routing follow-up work or replying. Omit routine saves from replies.
+Check the bot manifest. Start this workflow only when `memory.quiet` is `approved`. See [bot setup](fleet.md) for the creation default and opt-out. Save a durable preference, verified fact or correction, or verified reusable lesson as soon as the evidence supports it in the current turn. Save before routing follow-up work or replying. Omit routine saves from replies.
 
-From the bot project, run `python3 ../../codexos.py memory add KEY CONTENT --quiet --category CATEGORY --source SOURCE --evidence REFERENCE`. Use a stable key per topic. Use `preference` with source `operator` for an operator preference, `fact` for a factual correction, or `lesson` for a verified lesson. Record one brief statement with a reference to the operator item or verified artifact. Keep secrets, raw logs, and transcripts out of the ledger. Sharing and changes to permissions require separate approval.
+From the bot project, run `python3 ../../codexos.py memory add KEY CONTENT --quiet --category CATEGORY --source SOURCE --evidence REFERENCE`. Use a stable key per topic. Use `preference` with source `operator` for an operator preference, `fact` for a verified fact or correction, or `lesson` for a verified lesson. Record one brief statement with a reference to the operator item or verified artifact. Keep secrets, raw logs, and transcripts out of the ledger. Sharing and changes to permissions require separate approval.
 
 Before correcting an existing record, inspect its history with `memory list --all --key KEY`. If the evidence clearly supports replacing the current version, add `--replace REV` to the quiet add command, using the latest reviewed revision. The CLI archives the old versions and makes the correction active in one transaction. If the revision changed, review the current versions before retrying. For a contradiction with inconclusive evidence, use the ordinary add workflow to keep the versions disputed.
 
