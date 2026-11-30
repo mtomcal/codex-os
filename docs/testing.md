@@ -10,6 +10,9 @@ The harness creates disposable bots, exercises the public CLI, and checks that c
 
 The unittest stage checks Git-tracked paths and text for temporary planning IDs and uppercase tracker keys. It also caps tracked Python, JavaScript, and shell files at 1,000 lines and Python and JavaScript functions at a cyclomatic complexity of 60.
 
+Set `CODEXOS_PROPERTY_SEED` to an integer to replay the core properties with a different seed.
+Failures print the seed and command trace, and the mutation tests require every fault injected into a temporary copy to be detected.
+
 For new evidence from the desktop app, follow the [live Memory Lab guide](memory-lab.md). To grade captured runs as part of the same suite, supply a directory containing `live-evidence.json` and `dispatch-evidence.json` with `--evidence-dir`. To save the test reports, add `--results results/trial-1` with a new output path.
 
 With Node installed, the archive check also drives the desktop heartbeat through a running worker, a lost archive acknowledgement, and a retry. To replay a real missed cleanup, leave a reviewed worker unarchived after `dispatch delivered`, execute the heartbeat routine once, and compare the dispatch record and native archive before and after.

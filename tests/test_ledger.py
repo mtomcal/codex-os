@@ -9,7 +9,7 @@ from unittest.mock import patch
 import ledger
 
 
-class LedgerCommands(unittest.TestCase):
+class LedgerFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -39,6 +39,8 @@ class LedgerCommands(unittest.TestCase):
         revision = self.command(kind, "show", key)["revision"]
         return self.command(kind, "update", key, "--revision", str(revision), "--state", state, *extra)
 
+
+class LedgerCommands(LedgerFixture):
     def complete_workload(self):
         self.advance("workload", "build", "ready")
         self.advance("workload", "build", "running")
