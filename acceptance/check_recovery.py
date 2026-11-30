@@ -31,6 +31,72 @@ class Recovery(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="codexos-briefing-") as temp:
             self.replay_briefing(Path(temp))
 
+    def test_working_memory_budget_and_conflict_resolution(self):
+        with tempfile.TemporaryDirectory(prefix="codexos-working-memory-") as temp:
+            fleet = Path(temp)
+
+            def cli(*args):
+                result = subprocess.run([sys.executable, str(ROOT / "codexos.py"), "--home", temp, *args],
+                                        capture_output=True, text=True, check=True)
+                return json.loads(result.stdout)
+
+            cli("init")
+            manifest_path = fleet / "bots/chief-of-staff/bot.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["primary_thread"] = CHAT
+            manifest["setup"] = {"preferences": ["Setup-only phrase"]}
+            manifest_path.write_text(json.dumps(manifest))
+            cli("init")
+            memory = ("--source", "operator", "--evidence", "Fixture decision")
+            for index in range(120):
+                category = ("preference", "fact", "lesson")[index % 3]
+                cli("memory", "add", f"fixture-{index:03}", "雪🙂" * 90,
+                    "--category", category, *memory)
+            cli("memory", "add", "active-voice", "Use weekly summaries", "--category", "preference", *memory)
+            cli("memory", "add", "active-voice", "Use daily summaries", "--category", "preference", *memory)
+            cli("memory", "add", "release-clock", "Release cutoffs are at noon",
+                "--pin", "--confidence", "high", *memory)
+            for kind in ("workload", "commitment"):
+                cli(kind, "add", "release", "--title", "Release", "--objective", "Ship the fixture",
+                    "--owner", "operator", "--criteria", "Fixture passes", "--next-action", "Review results")
+
+            def recover():
+                return cli("state", "recover", "--chat", CHAT)
+
+            def check_budget(working):
+                # Match the actual CLI indentation for the value embedded in recovery JSON.
+                rendered = json.dumps({"working_memory": working}, ensure_ascii=False, indent=2)
+                value = rendered.split('"working_memory": ', 1)[1][:-2]
+                self.assertLessEqual(len(value.encode("utf-8")), 2048)
+
+            recalled = recover()
+            working = recalled["working_memory"]
+            self.assertEqual(recover()["working_memory"], working)
+            check_budget(working)
+            self.assertNotIn("preferences", recalled["bot"]["setup"])
+            self.assertNotIn("preferences", recalled)
+            self.assertNotIn("workloads", recalled)
+            self.assertNotIn("commitments", recalled)
+            self.assertEqual(working["pinned_facts"][0]["key"], "release-clock")
+            self.assertEqual(working["workloads"][0]["id"], "release")
+            self.assertEqual(working["commitments"][0]["id"], "release")
+            self.assertGreater(len(working["preferences"]), 1)
+            listed = {row["key"]: row for row in cli("memory", "preferences")}
+            self.assertEqual(listed["setup-preference-1"]["content"], "Setup-only phrase")
+            self.assertEqual(listed["active-voice"]["content"], "Use weekly summaries")
+            self.assertTrue(listed["active-voice"]["pending_conflict"])
+            self.assertEqual(next(row for row in working["preferences"] if row["key"] == "active-voice"), listed["active-voice"])
+
+            cli("memory", "resolve", "active-voice", "2", "--latest", "2", *memory)
+            working = recover()["working_memory"]
+            check_budget(working)
+            voice = next(row for row in working["preferences"] if row["key"] == "active-voice")
+            self.assertEqual(voice["content"], "Use daily summaries")
+            self.assertNotIn("pending_conflict", voice)
+            self.assertEqual([(row["rev"], row["status"]) for row in
+                              cli("memory", "list", "--key", "active-voice", "--all")],
+                             [(3, "active"), (2, "archived"), (1, "archived")])
+
     def replay_briefing(self, fleet):
         for source in ROOT.glob("*.py"):
             shutil.copyfile(source, fleet / source.name)
@@ -219,9 +285,9 @@ class Recovery(unittest.TestCase):
             "--source", "report", "--evidence", "Synthetic report")
         initial = recover()
         self.assertEqual(initial["bot"]["primary_thread"], CHAT)
-        for filename in ("SOUL.md", "USER.md", "MEMORY.md"):
+        for filename in ("SOUL.md", "AGENTS.md"):
             self.assertEqual(initial["startup"][filename], (bot / filename).read_text())
-        self.assertEqual(initial["preferences"][0]["content"], "Use weekly summaries")
+        self.assertEqual(initial["working_memory"]["preferences"][0]["content"], "Use weekly summaries")
         self.assertEqual(initial["schedule"], {"revision": revision, "bound": True})
         self.assertEqual(initial["routine"]["contents"], "Original arrival instructions.\n")
         cli("state", "ack", "--chat", CHAT, "--revision", str(initial["revision"]))
@@ -230,7 +296,7 @@ class Recovery(unittest.TestCase):
         # reflection, later turn, or second mutation can activate the correction.
         evidence = "Synthetic operator correction at 16:00 Phoenix"
         previous, = cli("memory", "list", "--all", "--key", "voice")
-        self.assertEqual(previous["content"], initial["preferences"][0]["content"])
+        self.assertEqual(previous["content"], initial["working_memory"]["preferences"][0]["content"])
         correction = ("memory", "add", "voice", "Use daily summaries", "--category", "preference",
                       "--source", "operator", "--evidence", evidence, "--replace", str(previous["rev"]))
         saved = cli(*correction, "--quiet")
@@ -240,7 +306,7 @@ class Recovery(unittest.TestCase):
         # Recovery gets neither the initial answer nor the operator correction.
         del initial, previous
         after_loss = recover()
-        self.assertEqual(after_loss["preferences"], [
+        self.assertEqual(after_loss["working_memory"]["preferences"], [
             {"key": "voice", "content": "Use daily summaries", "source": "operator",
              "evidence": evidence, "rev": saved["rev"]},
         ])
@@ -273,7 +339,7 @@ class Recovery(unittest.TestCase):
         day = 7
         (bot / "SOUL.md").write_text("Lead with open decisions.\n")
         (bot / "USER.md").write_text("Use the current operator preference.\n")
-        (bot / "MEMORY.md").write_text("Review current approval evidence.\n")
+        (bot / "MEMORY.md").write_text("Legacy authored memory stays on disk.\n")
         routine.write_text("Updated arrival instructions.\n")
         cli("workload", "update", "release", "--revision", "2", "--state", "blocked",
             "--next-action", "Verify the authorization")
@@ -285,18 +351,20 @@ class Recovery(unittest.TestCase):
 
         # An interrupted recovery leaves updates for the next ordinary turn.
         current = recover()
-        for filename in ("SOUL.md", "USER.md", "MEMORY.md"):
+        for filename in ("SOUL.md", "AGENTS.md"):
             self.assertEqual(current["startup"][filename], (bot / filename).read_text())
-        self.assertEqual([(p["content"], p["evidence"]) for p in current["preferences"]],
+        self.assertEqual([(p["content"], p["evidence"]) for p in current["working_memory"]["preferences"]],
                          [("Use daily summaries", evidence)])
         self.assertEqual(current["quiet_memory"], after_loss["quiet_memory"])
         self.assertEqual(current["routine"]["contents"], "Updated arrival instructions.\n")
         self.assertNotEqual(current["schedule"]["revision"], revision)
         self.assertFalse(current["schedule"]["bound"])
-        self.assertEqual(current["workloads"][0]["next_action"], "Verify the authorization")
-        self.assertEqual(current["workloads"][0]["state"], "blocked")
-        self.assertEqual(current["commitments"][0]["state"], "waiting")
+        self.assertEqual(current["working_memory"]["workloads"][0]["next_action"], "Verify the authorization")
+        self.assertEqual(current["working_memory"]["workloads"][0]["state"], "blocked")
+        self.assertEqual(current["working_memory"]["commitments"][0]["state"], "waiting")
         self.assertNotIn("STALE COMPACTION SUMMARY", json.dumps(current))
+        self.assertNotIn("Legacy authored memory", json.dumps(current))
+        self.assertEqual(set(current["startup"]), {"SOUL.md", "AGENTS.md"})
         self.assertEqual(current["acknowledged"], initial_revision)
         self.assertTrue({*receipts, "workload/release", "commitment/approval"} <=
                         {record["subject"] for record in current["pending"]})

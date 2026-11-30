@@ -842,6 +842,9 @@ async function check() {
     }
     assert.deepEqual(cli(...retry), trial.manifest());
     assert.deepEqual(trial.manifest().setup, {...choices, heartbeat, routines});
+    assert.deepEqual(cli("--bot", "delivery-tracker", "memory", "preferences"), [{
+        key: "setup-preference-1", content: "Use Phoenix time", source: "operator", evidence: "bot.json", rev: 1,
+    }]);
     assert.deepEqual(trial.manifest().routines.find(routine => routine.id === "heartbeat"), {
         id: "heartbeat", proposed_cadence: heartbeat.cadence, file: "routines/heartbeat.md",
     });
@@ -923,12 +926,13 @@ async function check() {
 
     for (const id of ["declined-memory", "unspecified-memory", "legacy-missing-memory", "legacy-direct"]) {
         invalidCLI(["--bot", id, ...quietWrite], /Quiet memory requires memory\.quiet to be approved in bot\.json/);
-        assert.deepEqual(cli("--bot", id, "memory", "list"), []);
+        assert.deepEqual(cli("--bot", id, "memory", "list").map(row => row.key),
+            id === "legacy-direct" ? [] : ["setup-preference-1"]);
     }
 
     cli("--bot", "memory-lab", ...quietWrite);
     cli("--bot", "delivery-tracker", ...quietWrite);
-    const preference = cli("--bot", "delivery-tracker", "memory", "preferences")[0];
+    const preference = cli("--bot", "delivery-tracker", "memory", "preferences").find(row => row.key === "review-time");
     assert.equal(preference.content, "Use Phoenix time");
     assert.equal(preference.evidence, "fixture-turn");
     assert.equal(preference.source, "operator");
