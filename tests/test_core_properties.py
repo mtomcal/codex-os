@@ -102,37 +102,39 @@ class ReceiptProperties(PropertyReplay, LedgerFixture):
                 self.assertEqual(self.command("evidence", "resolve", "workload", key, revision), payload)
 
     def test_store_leaves_unverified_and_unsynced_bytes_unpublished(self):
-        payload, revision = self.accept("publication")
-        digest = hashlib.sha256(payload).hexdigest()
-        stored = self.archive / digest
-        pending = self.archive / f".write-{digest}"
-        sync = os.fsync
-        open_file = os.open
+        with self.replay() as trace:
+            trace.append(("accept", "publication"))
+            payload, revision = self.accept("publication")
+            digest = hashlib.sha256(payload).hexdigest()
+            stored = self.archive / digest
+            pending = self.archive / f".write-{digest}"
+            sync = os.fsync
+            open_file = os.open
 
-        def collide(name, flags, *args, **kwargs):
-            if name == pending.name:
-                pending.write_bytes(b"other writer")
-            return open_file(name, flags, *args, **kwargs)
+            def collide(name, flags, *args, **kwargs):
+                if name == pending.name:
+                    pending.write_bytes(b"other writer")
+                return open_file(name, flags, *args, **kwargs)
 
-        def corrupt(fd):
-            if pending.exists():
-                pending.write_bytes(b"invalid pending bytes")
-            sync(fd)
+            def corrupt(fd):
+                if pending.exists():
+                    pending.write_bytes(b"invalid pending bytes")
+                sync(fd)
 
-        for name, patcher, failure in (
-            ("exclusive create", patch.object(os, "open", side_effect=collide), FileExistsError),
-            ("fsync", patch.object(os, "fsync", side_effect=OSError("write did not sync")), OSError),
-            ("verification", patch.object(os, "fsync", side_effect=corrupt), ValueError),
-        ):
-            with self.replay(fault=name) as trace:
-                trace.append(("archive", "publication"))
+            for name, patcher, failure in (
+                ("exclusive create", patch.object(os, "open", side_effect=collide), FileExistsError),
+                ("fsync", patch.object(os, "fsync", side_effect=OSError("write did not sync")), OSError),
+                ("verification", patch.object(os, "fsync", side_effect=corrupt), ValueError),
+            ):
+                trace.append(("archive", "publication", name))
                 with patcher, self.assertRaises(failure):
                     self.command("evidence", "archive", "workload", "publication", revision)
                 self.assertFalse(stored.exists())
                 self.assertEqual(self.hot.read_bytes(), payload)
                 if name == "exclusive create":
                     self.assertEqual(pending.read_bytes(), b"other writer")
-        self.assertEqual(self.command("evidence", "archive", "workload", "publication", revision)["hot"], "pinned")
+            trace.append(("retry archive", "publication"))
+            self.assertEqual(self.command("evidence", "archive", "workload", "publication", revision)["hot"], "pinned")
 
     def test_release_recovers_after_restart_without_overwriting_hot(self):
         rng = self.rng()
@@ -345,7 +347,6 @@ class ScheduleProperties(PropertyReplay, unittest.TestCase):
                 old = enqueue("current", names[-1], base - 4 * 3600)
                 carried = [enqueue("previous", "events", base - 86400, event="first"),
                            enqueue("previous", "events", base - 10, event="second", state="expired")]
-                future = enqueue("current", "events", base + 60, event="upcoming")
                 launched = enqueue("previous", "launched", base - 10, event="sent", state="expired")
                 db.execute("""INSERT INTO schedule_attempts
                     (id,attempt,token,project,chat,host,launch_requested) VALUES (?,?,?,?,?,?,?)""",
@@ -385,7 +386,6 @@ class ScheduleProperties(PropertyReplay, unittest.TestCase):
                     rows = occurrences()
                     self.assertEqual([job["id"] for job in result["work"]], expected)
                     self.assertEqual(sum(row["state"] in {"launching", "started"} for row in rows.values()), 3)
-                    self.assertEqual(rows[future]["state"], "ready")
                     for routine in [*names, "events", "launched"]:
                         in_flight = [row for row in rows.values() if row["routine"] == routine
                                      and row["state"] in {"launching", "started", "review"}]
@@ -394,6 +394,30 @@ class ScheduleProperties(PropertyReplay, unittest.TestCase):
                     db.execute("ROLLBACK TO replay_tick")
                     db.execute("RELEASE replay_tick")
                 self.assertEqual(*outcomes)
+
+    def test_tick_leaves_future_work_ready_even_with_spare_capacity(self):
+        now = datetime(2026, 1, 5, 9, tzinfo=timezone.utc).timestamp()
+        binding = {"approved_at": now - 3600, "project": "project",
+                   "chat": "primary", "generation": "binding"}
+        config = {"revision": "current", "catch_up_hours": 2, "timezone": "UTC",
+                  "window": {"days": ["mon"], "start": "09:00", "end": "10:00"},
+                  "routines": [{"id": key, "mode": "event", "file": f"{key}.md"}
+                               for key in ("due", "future")]}
+        with closing(sqlite3.connect(":memory:")) as db, self.replay() as trace:
+            db.row_factory = sqlite3.Row
+            ledger.install(db)
+            scheduled.install(db)
+            ids = {}
+            for routine, offset in (("future", self.rng().randrange(1, 60)), ("due", 0)):
+                trace.append(("enqueue", routine, now + offset, now, "incoming"))
+                ids[routine], _ = scheduled.enqueue(
+                    db, "current", routine, now + offset, now, event="incoming")
+            trace.append(("tick", now))
+            with patch.object(scheduled.secrets, "token_hex", return_value="a" * 32):
+                jobs = scheduled.tick(db, config, binding, "dispatcher", now)["work"]
+            self.assertEqual([job["id"] for job in jobs], [ids["due"]])
+            self.assertEqual(dict(db.execute("SELECT id,state FROM schedule_occurrences")),
+                             {ids["due"]: "launching", ids["future"]: "ready"})
 
     def test_daily_briefing_expires_at_local_midnight(self):
         rng = self.rng()
