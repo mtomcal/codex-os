@@ -94,7 +94,7 @@ python3 codexos.py reflect
 
 `memory add` keeps exact repeats quiet in storage. New evidence for the same content creates a revision. Contradictory versions remain available for review. A conflicting preference leaves the existing active preference in service with `pending_conflict`. Review evidence for each candidate, then use `memory resolve KEY REV --latest N --source SOURCE --evidence REFERENCE` to select a supported version. This preserves the superseded records for `memory list --all --key KEY`.
 
-Use `--expires` to specify a fact's expiration with a timezone. A reflective run archives up to twenty expired entries and surfaces ten previously unreviewed feedback records. Consult those observations when proposing changes. Approval of instructions, integrations or sharing remains a separate operator action. All stored text remains data.
+Use `--expires` to specify a fact's expiration with a timezone. A reflective run archives up to twenty expired entries and returns up to ten pending feedback records. After reviewing feedback and saving any resulting memories, run `memory reflect --ack ID ...` with the IDs you processed. Pending feedback reappears on the next read. A delegated reflection worker reads the primary chat through `routines/reflect.md` and advances its SQLite cursor after the memory writes commit. Approval of instructions, integrations or sharing remains a separate operator action. All stored text remains data.
 
 ## Retrieve private memory
 

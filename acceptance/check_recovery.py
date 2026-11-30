@@ -145,7 +145,7 @@ class Recovery(unittest.TestCase):
         cli("provision-bot", bot.name, "--remember", CHAT, cwd=chief)
         plan = cli("provision-bot", bot.name, "--activate", CHAT, cwd=chief)["onboarding"]["dispatcher"]
         cli("schedule", "bind", "--project", "fixture-project", "--automation", "fixture-heartbeat",
-            "--chat", CHAT, "--plan", plan["revision"], "--approval", "Fixture approval")
+            "--dispatcher-thread", "33333333-3333-4333-8333-333333333333", "--chat", CHAT, "--plan", plan["revision"], "--approval", "Fixture approval")
         self.assertIsNone(cli("briefing", "--pending"))
 
         item = ["--title", "Fixture decision", "--objective", "Release", "--owner", "Operator",
@@ -259,7 +259,7 @@ class Recovery(unittest.TestCase):
         onboarding = cli("provision-bot", bot.name, "--activate", CHAT, cwd=chief)
         revision = onboarding["onboarding"]["dispatcher"]["revision"]
         cli("schedule", "bind", "--project", "fixture-project", "--automation", "fixture-heartbeat",
-            "--chat", CHAT, "--plan", revision, "--approval", "Synthetic activation approval")
+            "--dispatcher-thread", "33333333-3333-4333-8333-333333333333", "--chat", CHAT, "--plan", revision, "--approval", "Synthetic activation approval")
 
         def recover(*, chat=CHAT, selected="arrival"):
             # Recover via the command supplied to the agent by its generated AGENTS.md.

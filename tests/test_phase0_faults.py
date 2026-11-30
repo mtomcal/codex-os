@@ -123,12 +123,12 @@ class Phase3ReflectionCrash(DisposableFleet):
             "reflect", "feedback_for_review", "id", "review-feedback", self.chief,
         )
 
-    def test_reproduces_loss_of_unacknowledged_reflect_feedback_after_crash(self):
-        self.assertEqual(self.repeated, [])
-
-    @unittest.expectedFailure
     def test_phase3_reflect_redelivers_unacknowledged_feedback_after_crash(self):
         self.assertEqual(self.repeated, self.first)
+        for _ in range(2):
+            self.assertEqual(self.cli("memory", "reflect", "--ack", "review-feedback"),
+                             {"acknowledged": ["review-feedback"]})
+        self.assertIsNone(self.cli("reflect"))
 
 
 class Phase3MailboxCrash(DisposableFleet):
@@ -140,9 +140,16 @@ class Phase3MailboxCrash(DisposableFleet):
         )
         self.assertEqual(self.cli("mailbox", "list", cwd=self.specialist), [assignment])
 
-    def test_reproduces_loss_of_unacknowledged_heartbeat_mail_after_crash(self):
-        self.assertEqual(self.repeated, [])
-
-    @unittest.expectedFailure
     def test_phase3_heartbeat_redelivers_unacknowledged_mail_after_crash(self):
         self.assertEqual(self.repeated, self.first)
+        denied = self.run_cli("heartbeat", "--ack", "review-report", cwd=self.chief)
+        self.assertNotEqual(denied.returncode, 0)
+        self.cli("mailbox", "report", "review-report", "Verified result", cwd=self.specialist)
+        self.assertEqual(self.cli("heartbeat", cwd=self.specialist)["mailbox"], self.first)
+        for _ in range(2):
+            self.assertEqual(self.cli("heartbeat", "--ack", "review-report", cwd=self.specialist),
+                             {"acknowledged": ["review-report"]})
+        self.assertIsNone(self.cli("heartbeat", cwd=self.specialist))
+        self.assertEqual(self.cli("heartbeat")["mailbox"][0]["evidence"], "Verified result")
+        self.cli("heartbeat", "--ack", "review-report")
+        self.assertIsNone(self.cli("heartbeat"))

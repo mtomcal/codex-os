@@ -175,6 +175,7 @@ class LedgerCommands(unittest.TestCase):
         result = self.command("reflect")
         self.assertEqual(result["archived"], [{"key": "temp", "rev": 1}])
         self.assertEqual(result["feedback_for_review"][0]["subject"], "daily alert")
+        self.command("reflect", "--ack", result["feedback_for_review"][0]["id"])
         self.assertIsNone(self.command("reflect"))
         self.assertEqual(self.command("memory", "list"), [])
 

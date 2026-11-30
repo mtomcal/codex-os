@@ -61,6 +61,7 @@ def prose(value):
 
 
 def install(db):
+    db.execute("CREATE TABLE IF NOT EXISTS primary_thread_cursor (thread TEXT PRIMARY KEY, turn TEXT NOT NULL)")
     statements = [
         """CREATE TABLE IF NOT EXISTS ledger_items(
             kind TEXT, id TEXT, title TEXT NOT NULL, objective TEXT NOT NULL, owner TEXT NOT NULL,
@@ -193,7 +194,13 @@ def commands(subparsers):
     fb.add_argument("--subject", type=prose, required=True)
     fb.add_argument("--outcome", type=prose, required=True)
     fb.add_argument("--evidence", type=prose, required=True)
-    subparsers.add_parser("reflect", help="Archive expired facts and review feedback")
+    for reflect_parser in (subparsers.add_parser("reflect"), memory.add_parser("reflect")):
+        action = reflect_parser.add_mutually_exclusive_group()
+        action.add_argument("--ack", nargs="+", type=identifier, metavar="ID",
+                            help="Acknowledge feedback after saving extracted memories")
+        action.add_argument("--primary", action="store_true", help="Read the primary thread and reflection cursor")
+        action.add_argument("--advance-primary", nargs=3, metavar=("THREAD", "PREVIOUS", "TURN"),
+                            help="Advance the primary cursor after saving extracted memories")
 
 
 def item(db, kind, key):
@@ -525,7 +532,32 @@ def memory(db, args, bot):
     return data
 
 
-def reflect(db):
+def reflect(db, args, bot):
+    if args.ack is not None:
+        ids = sorted(set(args.ack))
+        keys = json.dumps(ids)
+        matches = db.execute("""SELECT count(*) FROM ledger_feedback
+            WHERE id IN (SELECT value FROM json_each(?))""", (keys,)).fetchone()[0]
+        if matches != len(ids):
+            raise ValueError("Unknown feedback ID")
+        db.execute("""UPDATE ledger_feedback SET reflected=? WHERE reflected IS NULL
+            AND id IN (SELECT value FROM json_each(?))""", (now(), keys))
+        return {"acknowledged": ids}
+    if args.primary or args.advance_primary is not None:
+        primary = json.loads((bot / "bot.json").read_text(encoding="utf-8")).get("primary_thread")
+        row = db.execute("SELECT turn FROM primary_thread_cursor WHERE thread=?", (primary,)).fetchone()
+        previous = row["turn"] if row else None
+        if args.primary:
+            return {"primary_thread": primary, "cursor": previous}
+        thread, expected, turn = args.advance_primary
+        if not primary or thread != primary or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", turn):
+            raise ValueError("Use the registered primary thread and a valid turn ID")
+        if previous != turn:
+            if previous != (None if expected == "-" else expected):
+                raise ValueError("Primary reflection cursor changed. Reload the current cursor")
+            db.execute("""INSERT INTO primary_thread_cursor(thread,turn) VALUES(?,?)
+                ON CONFLICT(thread) DO UPDATE SET turn=excluded.turn""", (thread, turn))
+        return {"cursor": turn}
     stamp = now()
     expired = [dict(r) for r in db.execute("""SELECT key,rev FROM ledger_memory WHERE status!='archived'
                            AND expires<=? ORDER BY expires,key,rev LIMIT 20""", (stamp,))]
@@ -533,8 +565,6 @@ def reflect(db):
         db.execute("UPDATE ledger_memory SET status='archived' WHERE key=? AND rev=?", (r["key"], r["rev"]))
     feedback = [dict(r) for r in db.execute("""SELECT id,subject,outcome,evidence FROM ledger_feedback
                                WHERE reflected IS NULL ORDER BY created,id LIMIT 10""")]
-    for r in feedback:
-        db.execute("UPDATE ledger_feedback SET reflected=? WHERE id=?", (stamp, r["id"]))
     if expired or feedback:
         return {"archived": expired, "feedback_for_review": feedback}
     return None
@@ -548,7 +578,9 @@ def run(db, args, root, bot):
     if args.command == "evidence":
         return receipt_store.run(db, args, bot)
     if args.command == "memory":
-        return memory(db, args, bot)
+        if args.action != "reflect":
+            return memory(db, args, bot)
+        return reflect(db, args, bot)
     if args.command == "feedback":
         old = db.execute("SELECT * FROM ledger_feedback WHERE id=?", (args.id,)).fetchone()
         if old:
@@ -559,5 +591,5 @@ def run(db, args, root, bot):
                        (args.id, args.subject, args.outcome, args.evidence, now()))
         return {"id": args.id}
     if args.command == "reflect":
-        return reflect(db)
+        return reflect(db, args, bot)
     raise ValueError("unknown ledger command")

@@ -89,7 +89,7 @@ class StorageTests(unittest.TestCase):
     def test_readers_finish_before_writers_release_the_lock(self):
         self.seed_databases()
         with closing(sqlite3.connect(self.agent)) as agent, closing(sqlite3.connect(self.mailbox)) as mailbox:
-            for db, version in ((agent, 2), (mailbox, 1)):
+            for db, version in ((agent, 3), (mailbox, 1)):
                 self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
                 db.execute("BEGIN IMMEDIATE")
@@ -170,7 +170,7 @@ class StorageTests(unittest.TestCase):
                  "--evidence", "Confirmed legacy choice")
         self.assertEqual(prefs["setup-preference-1"]["content"], "Use plain language")
         with closing(sqlite3.connect(self.agent)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             with db:
                 db.execute("UPDATE ledger_memory SET content='Obsidian document' WHERE key='history'")
         self.assertEqual(search("zircon"), [])
@@ -194,7 +194,7 @@ class StorageTests(unittest.TestCase):
                 db.execute("PRAGMA user_version = 0")
         self.assertIn("Use plain text", self.cli("memory", "preferences"))
         self.assertEqual(json.loads(self.cli("mailbox", "list"))[0]["key"], "sample")
-        for path, version in ((self.agent, 2), (self.mailbox, 1)):
+        for path, version in ((self.agent, 3), (self.mailbox, 1)):
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)

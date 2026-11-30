@@ -20,6 +20,7 @@ function fakeHost({projects = fixture.projects.projects, primaryThreadId, execCo
     const automations = new Map();
     let sequence = 0;
     let crashCommand;
+    let delegationSource = primaryThreadId;
 
     function seedThread({thread, turns = [], projectId = null, archived = false}) {
         if (threads.has(thread.id)) throw Error("Duplicate fixture thread " + thread.id);
@@ -31,13 +32,13 @@ function fakeHost({projects = fixture.projects.projects, primaryThreadId, execCo
         return entry?.thread.hostId === hostId ? entry : undefined;
     }
 
-    function seedHistory(count, {archived = false, project = projects[0]} = {}) {
+    function seedHistory(count, {archived = false, project = projects[0], updatedAt = stamp} = {}) {
         for (let index = 0; index < count; index++) {
             const title = "Fixture history " + index;
             seedThread({
                 thread: {
                     id: uuid(++sequence), kind: "codex", hostId: project.hostId, title, preview: title,
-                    status: {type: "idle"}, cwd: project.path, createdAt: stamp, updatedAt: stamp,
+                    status: {type: "idle"}, cwd: project.path, createdAt: stamp, updatedAt,
                 },
                 projectId: project.projectId,
                 archived,
@@ -104,10 +105,10 @@ function fakeHost({projects = fixture.projects.projects, primaryThreadId, execCo
                 projectId,
             });
             const entry = threads.get(id);
-            startTurn(entry, primaryThreadId ? {
+            startTurn(entry, delegationSource ? {
                 type: "functionCallOutput", namespace: "codex_app", name: "create_thread",
                 output: {
-                    text: `<codex_delegation>\n  <source_thread_id>${primaryThreadId}</source_thread_id>\n  <input>${prompt}</input>\n</codex_delegation>`,
+                    text: `<codex_delegation>\n  <source_thread_id>${delegationSource}</source_thread_id>\n  <input>${prompt}</input>\n</codex_delegation>`,
                     truncated: false,
                 },
             } : {type: "userMessage", content: [{type: "text", text: prompt}]});
@@ -187,6 +188,14 @@ function fakeHost({projects = fixture.projects.projects, primaryThreadId, execCo
 
     return {
         tools, seedThread, seedHistory,
+        setDelegationSource(threadId) { delegationSource = threadId; },
+        finishThread(threadId, status = "completed") {
+            const entry = threads.get(threadId);
+            Object.assign(entry.turns[0], {status, completedAt: stamp + ++sequence});
+            entry.thread.status.type = "idle";
+            entry.revision++;
+            return entry.turns[0].id;
+        },
         crashAfterRead(command) { crashCommand = command; },
         compactPrimary(maxChars) {
             const {thread} = threads.get(primaryThreadId);

@@ -3,7 +3,7 @@ from contextlib import closing, contextmanager
 import sqlite3
 import time
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 15000
 
 
