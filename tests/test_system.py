@@ -24,7 +24,7 @@ class BotSession(unittest.TestCase):
         self.specialist = self.folder / "bots" / "eval-monitor"
 
     def call(self, *args, cwd=None):
-        process = subprocess.run([sys.executable, str(self.folder / "codexos.py"), *args],
+        process = subprocess.run([sys.executable, str(self.folder / "codexos.py"), "--root", str(self.folder), *args],
                                  cwd=cwd or self.folder, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout) if process.stdout else None
@@ -42,7 +42,7 @@ class BotSession(unittest.TestCase):
         publish(1, 90)
         self.assertIsNone(self.call("heartbeat", cwd=self.chief))
         publish(2, 80)
-        cli = [sys.executable, "../../codexos.py", "heartbeat"]
+        cli = [sys.executable, "../../codexos.py", "--root", str(self.folder), "heartbeat"]
         children = [subprocess.Popen(cli, cwd=self.chief, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True) for _ in range(3)]
         alerts = []
@@ -63,8 +63,10 @@ class BotSession(unittest.TestCase):
         self.call("mailbox", "assign", "eval-monitor", "check-score", "Check run 17", cwd=self.chief)
         self.assertEqual(len(self.call("mailbox", "list", cwd=self.specialist)), 1)
         self.assertEqual(self.call("heartbeat", cwd=self.specialist)["mailbox"][0]["key"], "check-score")
+        self.call("heartbeat", "--ack", "check-score", cwd=self.specialist)
         self.assertIsNone(self.call("heartbeat", cwd=self.specialist))
         self.call("mailbox", "report", "check-score", "run-17/result.json", cwd=self.specialist)
         self.assertEqual(self.call("heartbeat", cwd=self.chief)["mailbox"][0]["evidence"], "run-17/result.json")
+        self.call("heartbeat", "--ack", "check-score", cwd=self.chief)
         self.assertIsNone(self.call("heartbeat", cwd=self.chief))
         self.assertEqual(self.call("mailbox", "list", cwd=self.chief)[0]["evidence"], "run-17/result.json")

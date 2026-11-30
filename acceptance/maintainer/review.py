@@ -22,7 +22,7 @@ def sha(data):
 
 def invoke(folder, *args):
     result = subprocess.run(
-        [sys.executable, str(folder / "codexos.py"), *args], cwd=folder,
+        [sys.executable, str(folder / "codexos.py"), "--root", str(folder), *args], cwd=folder,
         text=True, capture_output=True, timeout=20, check=True,
     )
     return json.loads(result.stdout) if result.stdout else None

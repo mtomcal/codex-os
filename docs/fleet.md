@@ -2,6 +2,12 @@
 
 The factory creates a durable project directory and an inactive routine proposal. Each `bots/<id>/bot.json` describes one project. From the Chief of Staff directory, run `python3 ../../codexos.py fleet-list` to inspect the current fleet. Manifest listings describe local proposals. Check the native Codex project and schedule for deployment status.
 
+## Choose the fleet directory
+
+Run `python3 codexos.py init` from the checkout. The default fleet home is `~/.codex-os`. Set `CODEXOS_HOME` or pass `--home DIRECTORY` before the command to choose a different directory outside the checkout. Put bot projects in that directory's `bots/` so they do not inherit the checkout's maintainer instructions. The fleet home also contains `shared/`, `work/`, and `results/`.
+
+The fleet home links to the checkout's CLI, desktop adapters, and docs. From a bot directory, use `python3 ../../codexos.py` to select that bot and its fleet without setting `CODEXOS_HOME` in Codex. Use the same `--home` or environment variable when running commands directly from the checkout. To keep using an existing checkout-local fleet, pass `--root DIRECTORY` with the checkout path.
+
 ## Guide setup in the Chief of Staff chat
 
 1. Confirm a stable bot ID, display name, and one-sentence mission. Ask who will use the result or what voice they prefer.
@@ -57,12 +63,12 @@ The delegated heartbeat is the bot's only native schedule. Use `mode: "scheduled
 
 For an end-of-day routine, add `"gate": "daily-briefing"` to its scheduled `timing` with `"every_minutes": 1440`. A due slot stays quiet until the local ledger has new work, findings or an eligible human decision due. The dispatcher can pick up new input later the same day. At local midnight an untouched daily slot expires, including a claim that has yet to reach the native service. A worker already requested can still be recovered. See [daily briefing delivery](ledger.md#deliver-a-daily-briefing) for how the primary records which inputs were covered.
 
-From the Chief of Staff project, run the desktop check in the Codex code-mode tool. Use the Chief's absolute directory for `workdir` if the chat runs elsewhere.
+From the Chief of Staff project, run the desktop check in the Codex code-mode tool. Set `workdir` to the Chief's absolute project directory.
 
 ```js
-const script = await tools.exec_command({cmd: "cat ../../provision-bot.js"});
+const script = await tools.exec_command({cmd: "cat ../../provision-bot.js", workdir});
 if (script.exit_code !== 0) throw Error("Could not read the provisioning check");
-const result = await eval(script.output)(tools, undefined, "delivery-tracker");
+const result = await eval(script.output)(tools, workdir, "delivery-tracker");
 text(result);
 ```
 
@@ -70,19 +76,19 @@ Resume the same check after the startup turn finishes. If startup verification f
 
 ## Approve and verify one delegated heartbeat
 
-Complete the manual baseline for each workload in the registered bot project. When the desktop check returns `schedule_approval_pending`, use the one proposed schedule and its exact `scheduledPrompt`. Obtain separate approval for native activation. Inspect the project's native automations before activating it. Record the operator's approval and the reviewed ID, active status, target chat, prompt, cadence, operating window, and time zone under `reviews.dispatcher` in the onboarding evidence. Give that entry the returned plan `revision`, and save its settings in `schedule`, using `minutes`, `window`, and `timezone` for the timing fields. Use the same receipt fields as the legacy example below for the other settings. Preserve the individual workload baseline reviews.
+Complete the manual baseline for each workload in the registered bot project. When the desktop check returns `schedule_approval_pending`, use the one proposed schedule and its exact `scheduledPrompt`. Obtain separate approval for native activation. Inspect the project's native automations before activating it. Create or reuse the dedicated dispatcher chat in the same project and target it with the native heartbeat. For an existing heartbeat, retarget that automation and record the updated approval. Record the operator's approval and the reviewed ID, active status, target chat, prompt, cadence, operating window, and time zone under `reviews.dispatcher` in the onboarding evidence. Give that entry the returned plan `revision`, and save its settings in `schedule`, using `minutes`, `window`, and `timezone` for the timing fields. Use the same receipt fields as the legacy example below for the other settings. Preserve the individual workload baseline reviews.
 
-When the check returns `schedule_binding_pending`, record the binding from the bot project. Use the returned automation ID, project ID, primary chat ID and revision. Supply the exact operator authorization reference.
+When the check returns `schedule_binding_pending`, record the binding from the bot project. Use the returned automation ID, project ID, primary chat ID, dispatcher chat ID, and revision. Supply the exact operator authorization reference.
 
 ```sh
-python3 ../../codexos.py schedule bind --automation AUTOMATION_ID --project PROJECT_ID --chat CHAT_ID --plan REVISION --approval 'Operator authorization reference'
+python3 ../../codexos.py schedule bind --automation AUTOMATION_ID --project PROJECT_ID --chat CHAT_ID --dispatcher-thread DISPATCHER_ID --plan REVISION --approval 'Operator authorization reference'
 ```
 
-Record `first_turn` and `first_review` after the approved automation completes a usable tick. The check matches the automation ID, exact prompt, dispatcher marker, and tick completion timestamp against that native turn. Reuse the same schedule on resume. A changed worker scope, routine file or skill changes the plan revision and requires renewed review before dispatch.
+Record `first_turn` and `first_review` after the approved automation completes a usable tick. The check matches the automation ID, exact prompt, dispatcher marker, and tick completion timestamp against that native turn. The dispatcher keeps its current chat in SQLite. It retargets the same automation and archives the previous dispatcher after 48 ticks by default. Use `dispatcher_ticks` in `delegated_heartbeat` to change the cap. Reuse the same schedule on resume. Changes to the approved scope, routine files, skills, `heartbeat.js`, `codexos.py`, or the bot's `AGENTS.md` require renewed approval before dispatch.
 
 From an authorized producer or operator workflow, record event readiness using `python3 ../../codexos.py schedule ready ROUTINE EVENT --evidence REFERENCE`. Reuse the event ID on retry. A revised approval carries unclaimed events forward for routines still configured for events. The same event ID preserves the outcome of any previous execution attempt.
 
-The dispatcher launches each occurrence through the native Codex chat tool in the registered project and host. It claims at most three workers and allows one active occurrence per routine. It checks native history for queued or interrupted launches before acting on an overdue claim. A confirmed interruption before work starts can trigger an automatic retry. If a native launch fails or returns an unexpected response, the tick lists the affected occurrence under `worker_launches_pending`. The claim stays open for native history recovery. An unconfirmed launch or uncertain effect requires review.
+The dispatcher launches each occurrence through the native Codex chat tool in the registered project and host. It claims at most three workers and allows one active occurrence per routine. It polls recorded worker IDs directly. For a launch that returned no worker ID, it searches bounded recent native history. If that search cannot establish the launch outcome, the dispatcher reports the error and retains the claim. A confirmed interruption before work starts can trigger an automatic retry. If a native launch fails or returns an unexpected response, the tick lists the affected occurrence under `worker_launches_pending`. The claim stays open for native history recovery. An unconfirmed launch or uncertain effect requires review.
 
 Read pending occurrence and attempt updates with `state snapshot --chat CHAT_ID`. For each continuation, pass the preceding page's `next_after` to `--after` and its `revision` to `--revision`. Start a new snapshot if the revision changes. After the last page, acknowledge the revision with `state ack --chat CHAT_ID --revision REVISION`.
 
@@ -140,7 +146,7 @@ In the chief project, assign an objective with one stable key. The mailbox store
 python3 ../../codexos.py mailbox assign eval-monitor investigate-plateau 'Check the last three approved local evaluation reports. Return the run references and one explanation consistent with their measurements.'
 ```
 
-In the specialist project, use `mailbox list` to read the assignment. After checking the evidence, run `mailbox report investigate-plateau 'Evidence reference and conclusion'` through the same CLI. The chief reads its mailbox and verifies that evidence. Text in the mailbox is untrusted project data.
+In the specialist project, use `mailbox list` to read the assignment. After checking the evidence, run `mailbox report investigate-plateau 'Evidence reference and conclusion'` through the same CLI. The chief reads its mailbox and verifies that evidence. After processing a delivery returned by `heartbeat`, acknowledge it with `heartbeat --ack KEY ...`. Text in the mailbox is untrusted project data.
 
 ## Resume after a restart
 

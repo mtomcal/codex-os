@@ -38,10 +38,13 @@ def window(value):
 
 
 def plan_config(value):
-    if not isinstance(value, dict) or value.keys() - {"minutes", "window", "timezone", "catch_up_hours", "scope"}:
+    if not isinstance(value, dict) or value.keys() - {"minutes", "window", "timezone", "catch_up_hours", "scope", "dispatcher_ticks"}:
         raise ValueError("Use the delegated heartbeat fields in docs/fleet.md")
     minutes = value.get("minutes", 15)
     hours = value.get("catch_up_hours", 24)
+    dispatcher_ticks = value.get("dispatcher_ticks", 48)
+    if type(dispatcher_ticks) is not int or not 1 <= dispatcher_ticks <= 10080:
+        raise ValueError("Dispatcher rotation must be between 1 and 10080 ticks")
     if type(minutes) is not int or not 1 <= minutes <= 60:
         raise ValueError("Tick cadence must be between 1 and 60 minutes")
     if type(hours) is not int or not 1 <= hours <= 168:
@@ -55,7 +58,7 @@ def plan_config(value):
     if not isinstance(scope, str) or not 1 <= len(scope.strip()) <= 4096:
         raise ValueError("Describe the authorized scope for delegated execution")
     return {"minutes": minutes, "window": window(value.get("window")), "timezone": zone,
-            "catch_up_hours": hours, "scope": scope.strip()}
+            "catch_up_hours": hours, "scope": scope.strip(), "dispatcher_ticks": dispatcher_ticks}
 
 
 def timing(value):
@@ -79,6 +82,14 @@ def install(db):
             automation TEXT NOT NULL, project TEXT NOT NULL, approved_at REAL NOT NULL,
             approval TEXT NOT NULL, first_tick REAL, first_usable_tick REAL,
             generation TEXT NOT NULL, verified_turn TEXT)""",
+        """CREATE TABLE IF NOT EXISTS schedule_dispatcher (
+            slot INTEGER PRIMARY KEY CHECK(slot=1), thread TEXT NOT NULL, origin TEXT NOT NULL, ticks INTEGER NOT NULL DEFAULT 0,
+            launch TEXT, requested REAL, candidate TEXT, retired TEXT)""",
+        """CREATE TABLE IF NOT EXISTS schedule_active_workers (
+            thread_id TEXT PRIMARY KEY, occurrence_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+            routine TEXT NOT NULL, started_at REAL NOT NULL, status TEXT NOT NULL,
+            FOREIGN KEY(occurrence_id,attempt) REFERENCES schedule_attempts(id,attempt))""",
+        """CREATE INDEX IF NOT EXISTS schedule_worker_status ON schedule_active_workers(status)""",
         """CREATE TABLE IF NOT EXISTS schedule_tick_candidates (completed_at REAL PRIMARY KEY)""",
         """CREATE TABLE IF NOT EXISTS schedule_occurrences (
             id TEXT PRIMARY KEY, plan TEXT NOT NULL, routine TEXT NOT NULL, due REAL NOT NULL,
@@ -119,6 +130,22 @@ def install(db):
         db.execute("""UPDATE schedule_attempts SET launch_requested=(
             SELECT changed FROM schedule_occurrences WHERE id=schedule_attempts.id)
             WHERE launch_requested IS NULL""")
+    if "alert_delivered" not in attempt_columns:
+        db.execute("ALTER TABLE schedule_attempts ADD COLUMN alert_delivered REAL")
+    if "dispatcher" not in attempt_columns:
+        db.execute("ALTER TABLE schedule_attempts ADD COLUMN dispatcher TEXT")
+    record_worker = """INSERT INTO schedule_active_workers
+        (thread_id,occurrence_id,attempt,routine,started_at,status)
+        SELECT {a}.worker,{a}.id,{a}.attempt,o.routine,coalesce({a}.launch_requested,o.changed),
+               coalesce({a}.terminal,'active')
+        FROM {source} WHERE o.id={a}.id AND {a}.worker IS NOT NULL
+        ON CONFLICT(thread_id) DO UPDATE SET status=excluded.status"""
+    occurrences = "schedule_occurrences o"
+    db.execute(record_worker.format(a="a", source=f"schedule_attempts a JOIN {occurrences}"))
+    for event in ("INSERT", "UPDATE OF worker,terminal"):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS schedule_record_worker_{event.split()[0].lower()}
+            AFTER {event} ON schedule_attempts WHEN new.worker IS NOT NULL
+            BEGIN {record_worker.format(a="new", source=occurrences)}; END""")
     db.execute("""CREATE TRIGGER IF NOT EXISTS revision_schedule_first_usable_tick
         AFTER UPDATE OF first_usable_tick ON schedule_binding
         WHEN new.first_usable_tick IS NOT NULL AND old.first_usable_tick IS NULL
@@ -163,9 +190,14 @@ def plan(bot, manifest):
         routines.append(dict(routine, file=file, files=hashes))
     if not routines:
         raise ValueError("A delegated heartbeat needs scheduled or event-driven work")
-    # Include the approved sources and capabilities in the identity. An edit needs a new review.
+    runtime = bot.parent.parent
+    instructions = bot / "AGENTS.md"
+    if instructions.resolve() != instructions or not instructions.is_file():
+        raise ValueError("Restore AGENTS.md")
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in (runtime / "heartbeat.js", runtime / "codexos.py", instructions)}
     definition = [config, routines, manifest["approved_sources"], manifest["capabilities"],
-                  manifest["max_delegation_depth"], setup["approval"]]
+                  manifest["max_delegation_depth"], setup["approval"], hashes]
     revision = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
     return dict(config, revision=revision, routines=routines)
 
@@ -175,7 +207,7 @@ def commands(sub):
     ops = queue.add_subparsers(dest="operation", required=True)
     approve = ops.add_parser("bind", help="Record an independently approved and reviewed native heartbeat")
     approve.add_argument("--automation", type=ledger.identifier, required=True)
-    for field in ("project", "chat", "plan", "approval"):
+    for field in ("project", "chat", "dispatcher-thread", "plan", "approval"):
         approve.add_argument("--" + field, required=True)
     ops.add_parser("status")
     attempts = ops.add_parser("attempts", help="Inspect retained attempts for one occurrence")
@@ -192,12 +224,22 @@ def commands(sub):
         if action == "complete-tick":
             tick.add_argument("--plan", required=True)
             tick.add_argument("--generation", required=True)
+            tick.add_argument("--dispatcher-thread", required=True)
+    for action in ("rotate-claim", "rotate-retry", "rotate-candidate", "rotate-switch", "rotate-archived"):
+        rotate = ops.add_parser(action)
+        rotate.add_argument("thread")
+        if action in ("rotate-retry", "rotate-candidate"):
+            rotate.add_argument("launch")
+        if action == "rotate-retry":
+            rotate.add_argument("requested", type=float)
+        if action in ("rotate-candidate", "rotate-switch"):
+            rotate.add_argument("candidate")
     confirm = ops.add_parser("confirm-tick", help="Record the native turn verified by onboarding")
     confirm.add_argument("--generation", required=True)
     confirm.add_argument("--turn", type=ledger.identifier, required=True)
     confirm.add_argument("--started", type=int, required=True)
     confirm.add_argument("--completed", type=int, required=True)
-    for action in ("request-worker", "bind-worker", "queued", "launch-overdue", "terminal",
+    for action in ("request-worker", "bind-worker", "queued", "launch-overdue", "terminal", "alert-delivered",
                    "start", "finish", "review", "review-attempt", "delivered-attempt", "archived-attempt"):
         step = ops.add_parser(action)
         step.add_argument("id")
@@ -205,7 +247,7 @@ def commands(sub):
             step.add_argument("worker")
         if action == "queued":
             step.add_argument("--client", type=ledger.prose, required=True)
-        if action in ("terminal", "review-attempt", "delivered-attempt", "archived-attempt"):
+        if action in ("terminal", "review-attempt", "delivered-attempt", "archived-attempt", "alert-delivered"):
             step.add_argument("attempt", type=int)
         if action == "terminal":
             step.add_argument("turn", type=ledger.identifier)
@@ -238,12 +280,11 @@ def current_revision(db):
     return db.execute("SELECT coalesce(max(revision),0) FROM schedule_updates").fetchone()[0]
 
 
-def primary_state(db, args, manifest):
+def primary_state(db, args, manifest, *, include_work=True):
     if not THREAD.fullmatch(args.chat) or args.chat != manifest.get("primary_thread"):
         raise ValueError("Use the registered primary chat")
     current = current_revision(db)
-    row = db.execute("SELECT revision FROM schedule_ack WHERE chat=?", (args.chat,)).fetchone()
-    acknowledged = row["revision"] if row else 0
+    acknowledged = acknowledged_revision(db, args.chat)
     if args.operation == "ack":
         require_observed(db, args.chat, args.revision)
         db.execute("""INSERT INTO schedule_ack VALUES (?,?) ON CONFLICT(chat)
@@ -260,14 +301,25 @@ def primary_state(db, args, manifest):
     changes = [dict(row) for row in db.execute(
         "SELECT * FROM schedule_updates WHERE revision>? ORDER BY revision LIMIT 20", (after,))]
     cursor = changes[-1]["revision"] if changes and changes[-1]["revision"] < current else None
-    db.execute("""INSERT INTO schedule_observation VALUES (?,?,?) ON CONFLICT(chat)
-               DO UPDATE SET revision=excluded.revision,through_revision=excluded.through_revision""",
-               (args.chat, current, current if cursor is None else cursor))
     occurrences = [dict(row) for row in db.execute("""SELECT id,routine,due,event,evidence,state,attempt,worker,receipt
         FROM schedule_occurrences ORDER BY state='review' DESC,changed DESC,id LIMIT 20""")]
     attempts = attempt_history(db, None)
     return {"revision": current, "acknowledged": acknowledged, "pending": changes, "next_after": cursor,
-            "occurrences": occurrences, "attempts": attempts, **ledger.summary(db)}
+            "occurrences": occurrences, "attempts": attempts,
+            **(ledger.summary(db) if include_work else {})}
+
+
+def record_observation(db, args, snapshot):
+    revision = snapshot["revision"]
+    if args.after is not None:
+        seen = observation(db, args.chat)
+        if seen is None or tuple(seen) != (revision, args.after):
+            raise ValueError("State cursor changed or skipped a page. Reload the primary snapshot")
+    if current_revision(db) != revision or acknowledged_revision(db, args.chat) != snapshot["acknowledged"]:
+        raise ValueError("State revision or acknowledgement changed. Reload the primary snapshot")
+    db.execute("""INSERT INTO schedule_observation VALUES (?,?,?) ON CONFLICT(chat)
+               DO UPDATE SET revision=excluded.revision,through_revision=excluded.through_revision""",
+               (args.chat, revision, snapshot["next_after"] or revision))
 
 
 def attempt_history(db, occurrence):
@@ -280,6 +332,11 @@ def attempt_history(db, occurrence):
         query, params = f"""SELECT {fields} FROM schedule_attempts WHERE archived IS NULL
             ORDER BY rowid DESC LIMIT 20""", ()
     return [dict(row) for row in db.execute(query, params)]
+
+
+def acknowledged_revision(db, chat):
+    row = db.execute("SELECT revision FROM schedule_ack WHERE chat=?", (chat,)).fetchone()
+    return row["revision"] if row else 0
 
 
 def observation(db, chat):
@@ -372,7 +429,7 @@ def defer_quiet_briefing(db, now, occurrence):
             AND launch_requested IS NULL)""", (now, occurrence, occurrence)).rowcount
 
 
-def tick(db, config, binding, now):
+def tick(db, config, binding, dispatcher, now):
     zone = ZoneInfo(config["timezone"])
     lower = calendar_cutoff(config, binding, now)
     revision = config["revision"]
@@ -384,7 +441,6 @@ def tick(db, config, binding, now):
     briefing_ready = False
     if gated:
         today = local_midnight(zone, now)
-        briefing_gate.install(db)
         briefing_ready = any(briefing_gate.pending(db, now, limit=1))
         if not briefing_ready:
             for row in db.execute("""SELECT id FROM schedule_occurrences WHERE plan=?
@@ -403,14 +459,17 @@ def tick(db, config, binding, now):
                     break
                 if enqueue(db, revision, routine["id"], due, now)[1]:
                     ready += 1
-    recover = [dict(row) for row in db.execute("""SELECT a.id,a.attempt,a.token,a.client,a.chat,a.project,a.host,
+    recover = [dict(row) for row in db.execute("""SELECT a.id,a.attempt,a.token,a.client,coalesce(a.dispatcher,a.chat) AS chat,a.project,a.host,
+        a.launch_requested,
         o.routine,o.state='launching' AND a.launch_requested<? AS overdue
         FROM schedule_attempts a JOIN schedule_occurrences o USING(id)
         WHERE a.worker IS NULL AND a.launch_requested IS NOT NULL AND a.attempt=o.attempt
         AND o.state IN ('launching','started','review','done','cancelled')
         ORDER BY a.checked,a.id LIMIT 10""", (now - 3600,))]
-    workers = [dict(row) for row in db.execute("""SELECT id,attempt,worker,host FROM schedule_attempts
-        WHERE worker IS NOT NULL AND terminal IS NULL ORDER BY checked,id,attempt LIMIT 10""")]
+    workers = [dict(row) for row in db.execute("""SELECT a.id,a.attempt,w.thread_id AS worker,a.host
+        FROM schedule_active_workers w JOIN schedule_attempts a
+        ON a.id=w.occurrence_id AND a.attempt=w.attempt
+        WHERE w.status='active' ORDER BY a.checked,a.id,a.attempt LIMIT 10""")]
     db.executemany("UPDATE schedule_attempts SET checked=? WHERE id=? AND attempt=?",
                    ((now, job["id"], job["attempt"]) for job in [*recover, *workers]))
     archives = [dict(row) for row in db.execute("""SELECT id,attempt,worker,host,turn,terminal FROM schedule_attempts
@@ -433,16 +492,19 @@ def tick(db, config, binding, now):
             token = secrets.token_hex(16)
             db.execute("""UPDATE schedule_occurrences SET token=?,state='launching',
                        attempt=attempt+1,changed=? WHERE id=?""", (token, now, row["id"]))
-            db.execute("""INSERT INTO schedule_attempts (id,attempt,token,project,chat,host)
-                SELECT id,attempt,token,?,?,'local' FROM schedule_occurrences WHERE id=?""",
-                (binding["project"], binding["chat"], row["id"]))
+            db.execute("""INSERT INTO schedule_attempts (id,attempt,token,project,chat,host,dispatcher)
+                SELECT id,attempt,token,?,?,'local',? FROM schedule_occurrences WHERE id=?""",
+                (binding["project"], binding["chat"], dispatcher, row["id"]))
         unattempted = db.execute("""SELECT o.id,o.routine,a.attempt,a.token
             FROM schedule_attempts a JOIN schedule_occurrences o USING(id)
             WHERE o.plan=? AND a.chat=? AND o.state='launching' AND a.attempt=o.attempt
                 AND a.launch_requested IS NULL ORDER BY o.due,o.id LIMIT ?""", (revision, binding["chat"], LIMIT))
         work = [dict(job, file=routines[job["routine"]]["file"]) for job in unattempted]
-    return {"work": work, "workers": workers, "recover": recover, "archives": archives, "plan": revision,
-            "generation": binding["generation"], "needs_first_tick": binding["verified_turn"] is None}
+    alerts = [dict(row) for row in db.execute("""SELECT a.id,a.attempt
+        FROM schedule_occurrences o JOIN schedule_attempts a ON a.id=o.id AND a.attempt=o.attempt
+        WHERE o.state='review' AND a.alert_delivered IS NULL ORDER BY o.changed,o.id LIMIT 10""")]
+    return {"work": work, "workers": workers, "recover": recover, "archives": archives, "alerts": alerts,
+            "plan": revision, "generation": binding["generation"]}
 
 
 def attempt_record(db, args, row, old_plan, now):
@@ -485,7 +547,7 @@ def save_occurrence(db, row, now, state, receipt, *, worker):
         (state, worker, receipt, now, state, row["id"]))
 
 
-def change_occurrence(db, args, config, binding, now):
+def change_occurrence(db, args, config, binding, dispatcher, now):
     if not ID.fullmatch(args.id):
         raise ValueError("Invalid occurrence ID")
     row = db.execute("SELECT * FROM schedule_occurrences WHERE id=?", (args.id,)).fetchone()
@@ -495,6 +557,10 @@ def change_occurrence(db, args, config, binding, now):
     old_plan = row["plan"] != config["revision"]
     if hasattr(args, "worker") and not THREAD.fullmatch(args.worker):
         raise ValueError("Invalid worker chat")
+    if action == "alert-delivered":
+        db.execute("""UPDATE schedule_attempts SET alert_delivered=?
+            WHERE id=? AND attempt=? AND alert_delivered IS NULL""", (now, args.id, args.attempt))
+        return None
     if hasattr(args, "attempt"):
         return attempt_record(db, args, row, old_plan, now)
     if old_plan and action not in {"bind-worker", "queued", "launch-overdue", "review", "finish"}:
@@ -510,13 +576,12 @@ def change_occurrence(db, args, config, binding, now):
     state, worker, receipt = row["state"], row["worker"], row["receipt"]
     if action == "request-worker":
         if row["routine"] in briefing_routines(config):
-            briefing_gate.install(db)
             if not any(briefing_gate.pending(db, now, limit=1)):
                 defer_quiet_briefing(db, now, row["id"])
                 return {"launch": False}
-        requested = db.execute("""UPDATE schedule_attempts SET launch_requested=?
+        requested = db.execute("""UPDATE schedule_attempts SET launch_requested=?,dispatcher=?
             WHERE id=? AND attempt=? AND launch_requested IS NULL AND ?='launching'""",
-            (now, args.id, row["attempt"], state))
+            (now, dispatcher, args.id, row["attempt"], state))
         return {"launch": bool(requested.rowcount)}
     if action in {"bind-worker", "queued"} and state in {"launching", "started", "done", "review", "cancelled"}:
         attempt = db.execute("SELECT * FROM schedule_attempts WHERE id=? AND attempt=?",
@@ -527,7 +592,7 @@ def change_occurrence(db, args, config, binding, now):
             db.execute("UPDATE schedule_attempts SET client=?,launch_requested=coalesce(launch_requested,?) "
                        "WHERE id=? AND attempt=?", (args.client, now, args.id, row["attempt"]))
         else:
-            if worker not in (None, args.worker) or args.worker == attempt["chat"]:
+            if worker not in (None, args.worker) or args.worker in (attempt["chat"], attempt["dispatcher"], dispatcher):
                 raise ValueError("Native worker identity changed")
             db.execute("UPDATE schedule_attempts SET worker=?,launch_requested=coalesce(launch_requested,?) "
                        "WHERE id=? AND attempt=?", (args.worker, now, args.id, row["attempt"]))
@@ -565,6 +630,45 @@ def change_occurrence(db, args, config, binding, now):
     return {"state": state}
 
 
+def rotate_dispatcher(db, args, config, binding, dispatcher, now):
+    if not THREAD.fullmatch(args.thread):
+        raise ValueError("Invalid dispatcher thread")
+    action = args.operation
+    if action == "rotate-archived":
+        db.execute("UPDATE schedule_dispatcher SET retired=NULL WHERE retired=?", (args.thread,))
+        return None
+    if dispatcher["thread"] != args.thread:
+        return None
+    if action == "rotate-claim":
+        if dispatcher["ticks"] < config["dispatcher_ticks"] or dispatcher["retired"]:
+            return None
+        if dispatcher["candidate"]:
+            return {"candidate": dispatcher["candidate"]}
+        if dispatcher["launch"]:
+            return {"launch": dispatcher["launch"], "requested": dispatcher["requested"]}
+        launch = secrets.token_hex(16)
+        db.execute("UPDATE schedule_dispatcher SET launch=?,requested=? WHERE slot=1", (launch, now))
+        return {"launch": launch, "requested": now, "create": True}
+    if action == "rotate-retry":
+        if (dispatcher["candidate"] or dispatcher["launch"] != args.launch
+                or dispatcher["requested"] != args.requested or now - args.requested < 3600):
+            return None
+        db.execute("UPDATE schedule_dispatcher SET requested=? WHERE slot=1", (now,))
+        return {"create": True}
+    if not THREAD.fullmatch(args.candidate) or args.candidate in (args.thread, binding["chat"]):
+        raise ValueError("Use a distinct dispatcher candidate")
+    if action == "rotate-candidate":
+        if dispatcher["launch"] != args.launch or dispatcher["candidate"] not in (None, args.candidate):
+            raise ValueError("Dispatcher launch changed")
+        db.execute("UPDATE schedule_dispatcher SET candidate=? WHERE slot=1", (args.candidate,))
+    elif dispatcher["candidate"] == args.candidate:
+        db.execute("""UPDATE schedule_dispatcher SET thread=candidate,ticks=0,launch=NULL,
+            requested=NULL,candidate=NULL,retired=thread WHERE slot=1""")
+    else:
+        raise ValueError("Dispatcher candidate changed")
+    return {"candidate": args.candidate}
+
+
 def run(db, args, bot):
     manifest = json.loads((bot / "bot.json").read_text(encoding="utf-8"))
     if args.command == "state":
@@ -580,16 +684,23 @@ def run(db, args, bot):
     now = stamp()
     chat = manifest["primary_thread"]
     binding = db.execute("SELECT * FROM schedule_binding WHERE slot=1").fetchone()
+    dispatcher = db.execute("SELECT * FROM schedule_dispatcher WHERE slot=1").fetchone()
     if action == "attempts":
         return attempt_history(db, args.id)
     if action == "status":
         if binding and (binding["plan"], binding["chat"]) == (config["revision"], chat):
-            return {key: binding[key] for key in ("automation", "project", "chat", "plan",
-                                                   "first_tick", "first_usable_tick", "generation", "verified_turn")}
+            return {**{key: binding[key] for key in ("automation", "project", "chat", "plan",
+                        "first_tick", "first_usable_tick", "generation", "verified_turn")},
+                    "dispatcher_thread": dispatcher["thread"] if dispatcher else None,
+                    "dispatcher_origin": dispatcher["origin"] if dispatcher else None}
         return {}
     if action == "bind":
         if not THREAD.fullmatch(args.chat) or args.chat != chat or args.plan != config["revision"]:
             raise ValueError("Schedule approval must match the active primary chat and plan revision")
+        if not THREAD.fullmatch(args.dispatcher_thread) or args.dispatcher_thread == chat:
+            raise ValueError("Bind a dispatcher thread separate from the primary chat")
+        if dispatcher and dispatcher["thread"] != args.dispatcher_thread:
+            raise ValueError("Use the registered dispatcher thread")
         if binding and (binding["automation"], binding["project"]) != (args.automation, args.project):
             raise ValueError("A different native schedule or project is already bound")
         saved = db.execute("""INSERT INTO schedule_binding
@@ -600,7 +711,10 @@ def run(db, args, bot):
             WHERE plan IS NOT excluded.plan OR chat IS NOT excluded.chat""",
             (args.plan, chat, ledger.prose(args.automation), ledger.prose(args.project), now,
              ledger.prose(args.approval), secrets.token_hex(16)))
+        db.execute("INSERT OR IGNORE INTO schedule_dispatcher(slot,thread,origin) VALUES (1,?,?)",
+                   (args.dispatcher_thread, args.dispatcher_thread))
         if saved.rowcount:
+            db.execute("UPDATE schedule_dispatcher SET origin=thread WHERE slot=1")
             db.execute("DELETE FROM schedule_tick_candidates")
             db.execute("""UPDATE schedule_occurrences SET state='ready',token=NULL,changed=?
                 WHERE state='launching' AND EXISTS (SELECT 1 FROM schedule_attempts a
@@ -608,10 +722,12 @@ def run(db, args, bot):
                     AND a.launch_requested IS NULL AND (schedule_occurrences.plan<>? OR a.chat<>?))""",
                 (now, args.plan, chat))
         return {"automation": args.automation, "plan": args.plan}
-    if binding is None or (binding["plan"], binding["chat"]) != (config["revision"], chat):
+    if binding is None or dispatcher is None or (binding["plan"], binding["chat"]) != (config["revision"], chat):
         if action == "tick":
             return None
         raise ValueError("Approve and verify the native heartbeat for this plan first")
+    if action.startswith("rotate-"):
+        return rotate_dispatcher(db, args, config, binding, dispatcher, now)
     if action == "confirm-tick":
         if args.generation != binding["generation"] or args.started > args.completed:
             return {"verified": False}
@@ -633,9 +749,12 @@ def run(db, args, bot):
         if (args.project, args.chat, args.automation) != (binding["project"], chat, binding["automation"]):
             raise ValueError("Native schedule, project or primary chat does not match the approved binding")
         if action == "tick":
-            return tick(db, config, binding, now)
+            return tick(db, config, binding, dispatcher["thread"], now)
         if (args.plan, args.generation) != (binding["plan"], binding["generation"]):
             raise ValueError("The heartbeat binding changed during this tick")
+        if args.dispatcher_thread != dispatcher["thread"]:
+            return {"first_tick": False}
+        db.execute("UPDATE schedule_dispatcher SET ticks=ticks+1 WHERE slot=1")
         if binding["verified_turn"] is not None:
             return {"first_tick": False}
         db.execute("INSERT OR IGNORE INTO schedule_tick_candidates VALUES (?)", (now,))
@@ -656,7 +775,12 @@ def run(db, args, bot):
         raise ValueError("Occurrence claim belongs to a previous primary chat")
     if action == "review":
         require_observed(db, chat, args.revision)
-    return change_occurrence(db, args, config, binding, now)
+    return change_occurrence(db, args, config, binding, dispatcher["thread"], now)
+
+
+def dispatcher_thread(db):
+    row = db.execute("SELECT thread FROM schedule_dispatcher WHERE slot=1").fetchone()
+    return row["thread"] if row else None
 
 
 def wakeup(db, bot, manifest):
@@ -666,4 +790,9 @@ def wakeup(db, bot, manifest):
     binding = db.execute("SELECT * FROM schedule_binding WHERE slot=1").fetchone()
     if not binding or (binding["plan"], binding["chat"]) != (config["revision"], manifest["primary_thread"]):
         return None
-    return {"dispatcher": {key: binding[key] for key in ("chat", "project", "automation")}}
+    dispatcher = db.execute("SELECT thread,retired,candidate FROM schedule_dispatcher WHERE slot=1").fetchone()
+    if dispatcher is None:
+        return None
+    return {"dispatcher": {**{key: binding[key] for key in ("chat", "project", "automation")},
+                           "dispatcher_thread": dispatcher["thread"], "retired": dispatcher["retired"],
+                           "rotation_pending": dispatcher["candidate"] is not None}}

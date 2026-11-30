@@ -32,7 +32,7 @@ def save(path, value):
 
 
 def cli(path, *args):
-    r = subprocess.run([sys.executable, str(path / "fleet/codexos.py"), *args],
+    r = subprocess.run([sys.executable, str(path / "fleet/codexos.py"), "--root", str(path / "fleet"), *args],
                        cwd=path / "fleet", capture_output=True, text=True)
     if r.returncode:
         raise ValueError(r.stderr.strip())

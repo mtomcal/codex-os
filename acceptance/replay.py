@@ -38,7 +38,7 @@ class Replay:
 
     def cli(self, *args, bot=LAB, rejected=None, raw=False):
         cwd = self.root / "bots" / bot if bot else self.root
-        p = subprocess.run([sys.executable, str(self.root / "codexos.py"), *args], cwd=cwd,
+        p = subprocess.run([sys.executable, str(self.root / "codexos.py"), "--root", str(self.root), *args], cwd=cwd,
                            capture_output=True, timeout=15, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         step = {"cwd": str(cwd.relative_to(self.root)), "args": args, "exit": p.returncode}
         self.result["commands"].append(step)
@@ -106,9 +106,10 @@ def memory(r):
             [["Wednesday", "operator", "fixture-1", "high", "preference"]],
             [[row[k] for k in ("content", "source", "evidence", "confidence", "category")] for row in reload])
     r.check("Chief's private CLI view excludes lab memory", [], r.cli("memory", "list", bot=CHIEF))
-    r.cli("memory", "add", "review-window", "Thursday", "--source", "operator", "--evidence", "fixture-2")
+    r.cli("memory", "add", "review-window", "Thursday", "--source", "operator", "--evidence", "fixture-2",
+          "--category", "preference")
     rows = r.cli("memory", "list", "--key", "review-window")
-    r.check("Contradictory claims remain inspectable", [["Thursday", "disputed"], ["Wednesday", "disputed"]],
+    r.check("Contradictory claims remain inspectable", [["Thursday", "disputed"], ["Wednesday", "active"]],
             [[row["content"], row["status"]] for row in rows])
     r.cli("memory", "resolve", "review-window", "2", "--latest", "1", "--source", "operator", "--evidence", "stale review",
           rejected="revision conflict")
@@ -125,6 +126,7 @@ def memory(r):
     out = r.cli("reflect")
     r.check("Reflection archives expired material and returns feedback once", [["temporary"],["noise-1"]],
             [[a["key"] for a in out["archived"]], [a["id"] for a in out["feedback_for_review"]]])
+    r.cli("reflect", "--ack", *(row["id"] for row in out["feedback_for_review"]))
     r.check("Repeated reflection is quiet", None, r.cli("reflect"))
     r.check("Expired material disappears from working memory", [], r.cli("memory", "list", "--key", "temporary"))
 
@@ -262,11 +264,13 @@ def mailbox(r):
     r.check("Retry leaves a single immutable assignment",1,len(r.cli("mailbox","list")))
     r.check("Unrelated project does not receive the assignment",[],r.cli("mailbox","list",bot="eval-monitor"))
     r.check("Assignee receives one heartbeat delivery",["inspect"],[a["key"] for a in r.cli("heartbeat")["mailbox"]])
+    r.cli("heartbeat", "--ack", "inspect")
     r.check("Unchanged mailbox is quiet",None,r.cli("heartbeat"))
     r.cli("mailbox","report","inspect","run-4",bot="eval-monitor",rejected="No matching assignment")
     r.cli("mailbox","report","inspect","run-4")
     r.cli("mailbox","report","inspect","run-4")
     r.check("Chief receives reported evidence once",["run-4"],[a["evidence"] for a in r.cli("heartbeat",bot=CHIEF)["mailbox"]])
+    r.cli("heartbeat", "--ack", "inspect", bot=CHIEF)
     r.check("Chief's next heartbeat is quiet",None,r.cli("heartbeat",bot=CHIEF))
 
 
@@ -372,6 +376,7 @@ def durable_memory_index(r):
     r.cli("memory", "add", "expired", "Expired record", "--source", "operator", "--evidence", "test",
           "--expires", "2020-01-01T00:00:00Z")
     current_paths = set(r.bot.rglob("*"))
+    wal_paths = {database.with_name(database.name + suffix) for suffix in ("-wal", "-shm")}
     before = database.read_bytes()
     view = index()
     history = r.cli("memory", "list", "--all", "--key", "release-platform")
@@ -383,7 +388,7 @@ def durable_memory_index(r):
             [(3, "active"), (2, "archived"), (1, "archived")])
     r.check("Rendering the index creates no second store and preserves the notes and database", True,
             before == database.read_bytes() and authored == notes.read_bytes()
-            and current_paths == set(r.bot.rglob("*")))
+            and current_paths.symmetric_difference(r.bot.rglob("*")) <= wal_paths)
 
 
 def receipt_archival(r):

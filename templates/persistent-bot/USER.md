@@ -1,3 +1,3 @@
-# Operator preferences
+# Operator background
 
-Read the confirmed setup preferences in the manifest when present. Record any later changes here only when the operator confirms them. Routine cadences in the manifest are proposals.
+Use this file for static biographical information. Read current preferences with `python3 ../../codexos.py memory preferences`.

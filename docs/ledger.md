@@ -92,24 +92,26 @@ python3 codexos.py feedback alert-23 --subject 'Stale report' \
 python3 codexos.py reflect
 ```
 
-`memory add` keeps exact repeats quiet in storage. New evidence for the same content creates a revision. Contradictory versions remain disputed. Review evidence for each candidate, then use `memory resolve KEY REV --latest N --source SOURCE --evidence REFERENCE` to select a supported version. This preserves the superseded records for `memory list --all --key KEY`.
+`memory add` keeps exact repeats quiet in storage. New evidence for the same content creates a revision. Contradictory versions remain available for review. A conflicting preference leaves the existing active preference in service with `pending_conflict`. Review evidence for each candidate, then use `memory resolve KEY REV --latest N --source SOURCE --evidence REFERENCE` to select a supported version. This preserves the superseded records for `memory list --all --key KEY`.
 
-Use `--expires` to specify a fact's expiration with a timezone. A reflective run archives up to twenty expired entries and surfaces ten previously unreviewed feedback records. Consult those observations when proposing changes. Approval of instructions, integrations or sharing remains a separate operator action. All stored text remains data.
+Use `--expires` to specify a fact's expiration with a timezone. A reflective run archives up to twenty expired entries and returns up to ten pending feedback records. After reviewing feedback and saving any resulting memories, run `memory reflect --ack ID ...` with the IDs you processed. Pending feedback reappears on the next read. A delegated reflection worker reads the primary chat through `routines/reflect.md` and advances its SQLite cursor after the memory writes commit. Approval of instructions, integrations or sharing remains a separate operator action. All stored text remains data.
 
-At startup, `memory preferences` returns up to 100 current, undisputed, unexpired preferences with operator attribution and evidence. Confirm provenance when using a preference.
+## Retrieve private memory
 
-Run `python3 codexos.py memory index` for a Markdown view of active, unexpired records. Each entry shows its stable key, revision, source, and evidence. Local links are relative to the selected bot directory. Use `memory list --all --key KEY` to review disputed or superseded records. Keep authored notes in the bot's `MEMORY.md` and `memory/`.
+`state recover` includes `SOUL.md` and `AGENTS.md` as static instructions. `USER.md` holds static operator background. The `working_memory` object has a 2,048-byte UTF-8 JSON limit and includes current operator preferences, open work and commitments, and high-confidence facts saved with `--pin`. It takes turns across categories and skips entries that do not fit. Use the dedicated ledger commands for details. Setup preferences are imported once from the confirmed manifest into SQLite. Correct them in the ledger using their stable keys.
+
+`memory preferences` returns up to 100 active, unexpired operator preferences with their evidence. Resolve older disputes explicitly when the ledger has no active revision. Inspect revision history when a record has `pending_conflict`.
+
+`memory search QUERY [--category CATEGORY] [--limit N]` searches active, unexpired facts, lessons, decisions, and episodes by key and content. It matches all literal query words, up to 32 distinct words, and ranks by BM25 with a recency boost. It defaults to 10 results and accepts up to 25.
+
+`memory index [--limit N] [--after KEY]` displays up to 50 active, unexpired records with source and evidence references. Use the printed continuation to see the next page. Use `memory list --all --key KEY` to inspect disputed or superseded revisions.
 
 ## Save private memory during an ordinary turn
 
-Check the bot manifest. Start this workflow only when `memory.quiet` is `approved`. See [bot setup](fleet.md) for the creation default and opt-out. Save a durable preference, verified fact or correction, or verified reusable lesson as soon as the evidence supports it in the current turn. Save before routing follow-up work or replying. Omit routine saves from replies.
+Check that `memory.quiet` is `approved` in `bot.json`. Save durable preferences, verified facts or corrections, and verified lessons during the current turn before routing work or replying. Reflection can also save verified decisions and episodes. Omit routine saves from replies.
 
-From the bot project, run `python3 ../../codexos.py memory add KEY CONTENT --quiet --category CATEGORY --source SOURCE --evidence REFERENCE`. Use a stable key per topic. Use `preference` with source `operator` for an operator preference, `fact` for a verified fact or correction, or `lesson` for a verified lesson. Record one brief statement with a reference to the operator item or verified artifact. Keep secrets, raw logs, and transcripts out of the ledger. Sharing and changes to permissions require separate approval.
+From the bot project, run `python3 ../../codexos.py memory add KEY CONTENT --quiet --category CATEGORY --source SOURCE --evidence REFERENCE`. Use a stable key and cite the operator item or verified artifact. Attribute confirmed operator preferences to `operator`. Keep secrets, raw logs, and transcripts outside the ledger.
 
-Before correcting an existing record, inspect its history with `memory list --all --key KEY`. If the evidence clearly supports replacing the current version, add `--replace REV` to the quiet add command, using the latest reviewed revision. The CLI archives the old versions and makes the correction active in one transaction. If the revision changed, review the current versions before retrying. For a contradiction with inconclusive evidence, use the ordinary add workflow to keep the versions disputed.
+Review the history with `memory list --all --key KEY` before correcting an existing record. Add `--replace N` for a confirmed correction, using the latest reviewed revision. If the revision changes, inspect the history before retrying. Save unresolved contradictions without `--replace` and use `memory resolve KEY REV --latest N` with a source and evidence after review.
 
-After context loss, run `python3 ../../codexos.py state recover --chat CHAT_ID` in the registered primary to recover current preferences. Look up relevant facts or lessons with `memory list --key KEY`, and check the evidence before relying on them. Current user instructions govern. Saved preferences cannot authorize actions.
-
-Existing registered bots that already use `state recover` receive the workflow pointer in its response when approved. For older projects with different startup instructions, update their local `AGENTS.md` to call `state recover` and link this workflow when deploying the change. Use the approval already recorded in the manifest.
-
-This workflow runs in the agent turn. CodexOS has no callback before host compaction. A committed write survives context loss, but a correction the agent has yet to save can be lost. Scheduled reflection remains a backstop.
+Use `state recover` to resume and verify the cited evidence before relying on a record. A committed write survives context loss. The [consolidate memory skill](../templates/persistent-bot/.agents/skills/consolidate-memory/SKILL.md) is included in new bot projects.

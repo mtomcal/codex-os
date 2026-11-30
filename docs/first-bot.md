@@ -10,12 +10,12 @@ You need Python 3.11 or later, macOS or Linux, and a local disk. The framework u
    python3 codexos.py init
    ```
 
-   This creates two local project folders in `bots/`. Start with `chief-of-staff`. The optional `eval-monitor` project can stay inactive. You can run `init` again without overwriting your bot’s settings.
+   This creates two local projects under `bots/` in the fleet home. The default home is `~/.codex-os`. Set `CODEXOS_HOME` to use another location. Start with `chief-of-staff`. The optional `eval-monitor` project can stay inactive. You can run `init` again without overwriting your bot’s settings.
 
 2. Check the Chief of Staff from its own directory.
 
    ```sh
-   cd bots/chief-of-staff
+   cd "${CODEXOS_HOME:-$HOME/.codex-os}/bots/chief-of-staff"
    python3 ../../codexos.py status
    python3 ../../codexos.py heartbeat
    ```

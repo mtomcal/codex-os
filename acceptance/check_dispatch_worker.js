@@ -21,7 +21,7 @@ async function run(root) {
     }
     cpSync(join(source, "templates"), join(root, "templates"), {recursive: true});
     const cli = (cwd, ...args) => {
-        const result = spawnSync("python3", [join(root, "codexos.py"), ...args], {cwd, encoding: "utf8"});
+        const result = spawnSync("python3", [join(root, "codexos.py"), "--root", root, ...args], {cwd, encoding: "utf8"});
         assert.equal(result.status, 0, result.stderr);
         return JSON.parse(result.stdout);
     };

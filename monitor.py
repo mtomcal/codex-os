@@ -11,6 +11,8 @@ import re
 import stat
 import time
 
+import ledger
+
 COMMANDS = {"source-add", "source-list", "source-resume", "source-disable",
             "heartbeat", "findings"}
 KINDS = {
@@ -62,7 +64,10 @@ def commands(subparsers):
         subparsers.add_parser(name).add_argument("id")
     subparsers.add_parser("source-list")
     pulse = subparsers.add_parser("heartbeat", help="poll a bounded set of eligible sources")
-    pulse.add_argument("--operations", action="store_true", help="Run the approved operational collector")
+    mode = pulse.add_mutually_exclusive_group()
+    mode.add_argument("--operations", action="store_true", help="Run the approved operational collector")
+    mode.add_argument("--ack", nargs="+", type=ledger.identifier, metavar="KEY",
+                      help="Acknowledge mailbox deliveries after processing")
     pulse.add_argument("--limit", type=bounded(1, 32), default=8)
     recent = subparsers.add_parser("findings")
     recent.add_argument("--limit", type=bounded(1, 100), default=20)

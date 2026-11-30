@@ -89,24 +89,25 @@
         if (plan.issue) return status("routine_setup_pending", plan.issue, main);
 
         // Onboarding receipts name native turns. Read only a bounded part of the bound chat.
-        let history;
-        async function findTurn(turnId) {
-            if (!history) {
-                history = [];
+        const histories = new Map();
+        async function findTurn(turnId, threadId = chatId) {
+            if (!histories.has(threadId)) {
+                const history = [];
                 let cursor;
                 for (let page = 0; page < 5; page++) {
                     const result = await native("mcp__codex_app__read_thread", {
-                        threadId: chatId, hostId, cursor, turnLimit: 10, itemLimit: 100, includeOutputs: true,
+                        threadId, hostId, cursor, turnLimit: 10, itemLimit: 100, includeOutputs: true,
                     });
-                    if (result.thread?.id !== chatId || result.thread.kind !== "codex" ||
+                    if (result.thread?.id !== threadId || result.thread.kind !== "codex" ||
                         result.thread.hostId !== hostId || result.thread.cwd !== directory)
                         throw Error("Native history is from a different chat");
                     history.push(...result.turns);
                     cursor = result.page?.nextCursor;
                     if (!cursor) break;
                 }
+                histories.set(threadId, history);
             }
-            return history.find(turn => turn.id === turnId && turn.status === "completed");
+            return histories.get(threadId).find(turn => turn.id === turnId && turn.status === "completed");
         }
         function successfulRun(turn, routinePrompt, marker, scheduled) {
             if (!turn || turn.nextItemCursor) return false;
@@ -175,29 +176,38 @@
             const marker = "CodexOS heartbeat verified: " + id + " " + revision;
             const scheduledPrompt = [
                 "CodexOS delegated heartbeat for " + id + " (" + revision + ").",
-                "Run the checked-in ../../heartbeat.js once in desktop code mode with tools, the bot's absolute project path, and {automationId: ID} from this native wakeup's automation_id.",
-                "The dispatcher handles due work. Report any actionable dispatch problem and otherwise end quietly.",
+                "Use the bot's absolute project path as workdir. In desktop code mode, use tools.exec_command with that workdir to read ../../heartbeat.js into script.",
+                "Run await eval(script.output)(tools, workdir, {automationId}) once, with automationId set to this native wakeup's automation_id.",
+                "The dispatcher sends actionable alerts to the primary chat. Record adapter errors here and end quietly otherwise.",
                 "If the dispatcher returns first_tick: true, record this exact line: " + marker,
             ].join("\n");
             const details = {...main, revision, schedule, scheduledPrompt, projectId, evidenceFile: plan.evidence_file};
             const saved = review.schedule;
             if (review.revision !== revision || !reference(saved?.approval))
                 return status("schedule_approval_pending", "Record the separate authorization for this bot’s one heartbeat.", details);
+            const dispatcher = saved.target_chat;
             if (!reference(saved.id) || !reference(saved.review) || saved.status !== "ACTIVE" ||
-                saved.target_chat !== chatId || saved.prompt !== scheduledPrompt ||
+                typeof dispatcher !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(dispatcher) ||
+                dispatcher === chatId || saved.prompt !== scheduledPrompt ||
                 saved.minutes !== minutes || saved.timezone !== timezone ||
                 saved.window?.start !== window.start || saved.window?.end !== window.end ||
                 JSON.stringify(saved.window?.days) !== JSON.stringify(window.days))
-                return status("schedule_verification_pending", "Verify the single authorized native heartbeat and record its settings.", details);
+                return status("schedule_verification_pending",
+                    "Create or reuse a dedicated dispatcher in this project. Verify that the authorized heartbeat targets it and record its settings.",
+                    {...details, dispatcherThread: state.dispatcher_thread,
+                        dispatcherTitle: "CodexOS Dispatcher - " + id,
+                        dispatcherPrompt: "This is a CodexOS dispatcher. End this setup turn quietly."});
+            details.dispatcherThread = state.dispatcher_thread ?? dispatcher;
             const binding = await cli(undefined, undefined, ["status"]).catch(() => ({}));
             if (binding.automation !== saved.id || binding.plan !== revision || binding.chat !== chatId ||
-                binding.project !== projectId || !/^[a-f0-9]{32}$/.test(binding.generation))
+                binding.project !== projectId || binding.dispatcher_origin !== dispatcher ||
+                !/^[a-f0-9]{32}$/.test(binding.generation))
                 return status("schedule_binding_pending", "Record the verified heartbeat with the fleet CLI.", {...details, automationId: saved.id});
             if (reference(saved.first_review) && reference(saved.first_turn) && binding.verified_turn === saved.first_turn)
                 return status("ready", null, {...main, setupReady: true});
             try {
                 const turn = typeof saved.first_turn === "string" && /^[a-z0-9][a-z0-9._-]{0,79}$/.test(saved.first_turn)
-                    && await findTurn(saved.first_turn);
+                    && await findTurn(saved.first_turn, dispatcher);
                 const input = turn?.items?.[0]?.output?.text;
                 const envelope = input?.match(/^<heartbeat>\n  <automation_id>([^<]+)<\/automation_id>\n  <current_time_iso>[^<]+<\/current_time_iso>\n  <instructions>\n([\s\S]*)\n  <\/instructions>\n<\/heartbeat>\n?$/);
                 const answer = turn?.items?.findLast(item => item.type === "agentMessage" && item.phase === "final_answer");
