@@ -24,7 +24,7 @@ class DispatchTest(unittest.TestCase):
                         "--scope", "Approved fixture parser and test only")
 
     def cli(self, *args, rejected=False):
-        result = subprocess.run([sys.executable, str(self.root / "codexos.py"), *args],
+        result = subprocess.run([sys.executable, str(self.root / "codexos.py"), "--root", str(self.root), *args],
                                 cwd=self.root, capture_output=True, text=True)
         if rejected:
             self.assertNotEqual(result.returncode, 0)

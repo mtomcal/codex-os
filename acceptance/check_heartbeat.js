@@ -171,14 +171,14 @@ async function checkActiveWorkerDrift() {
         cpSync(join(__dirname, "../templates"), join(root, "templates"), {recursive: true});
         const project = join(root, "bots", "chief-of-staff");
         function dispatch(...args) {
-            return readResult(spawnSync("python3", ["codexos.py", ...args], {cwd: root, encoding: "utf8"}));
+            return readResult(spawnSync("python3", ["codexos.py", "--root", root, ...args], {cwd: root, encoding: "utf8"}));
         }
         function readResult(result) {
             assert.equal(result.status, 0, result.stderr);
             return result.stdout.trim() ? JSON.parse(result.stdout) : null;
         }
         function rejected(error, ...args) {
-            const result = spawnSync("python3", ["codexos.py", "dispatch", ...args], {cwd: root, encoding: "utf8"});
+            const result = spawnSync("python3", ["codexos.py", "--root", root, "dispatch", ...args], {cwd: root, encoding: "utf8"});
             assert.notEqual(result.status, 0);
             assert.match(result.stderr, error);
         }

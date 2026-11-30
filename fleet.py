@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import tempfile
 
 import scheduled
+import storage
 
 
+RUNTIME = Path(__file__).resolve().parent
+MAILBOX = Path("shared/state/mailbox.sqlite")
 CHIEF = "chief-of-staff"
 DEFAULT_QUIET_MEMORY = "approved"
 SEEDS = (
@@ -37,7 +39,20 @@ FOLDERS = (
 
 
 def install(db):
-    """Fleet records are per-project JSON manifests."""
+    db.execute("""CREATE TABLE IF NOT EXISTS bot_provisioning (
+        bot TEXT PRIMARY KEY, candidate TEXT, verified INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS bot_baseline_proofs (
+        bot TEXT NOT NULL, routine TEXT NOT NULL, path TEXT NOT NULL, chat TEXT NOT NULL,
+        project TEXT NOT NULL, revision TEXT NOT NULL, turn TEXT NOT NULL,
+        PRIMARY KEY (bot,routine))""")
+    db.execute("CREATE TABLE IF NOT EXISTS mailbox_seen (key TEXT PRIMARY KEY)")
+
+
+def install_mailbox(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS assignments (
+        key TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+        objective TEXT NOT NULL, evidence TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        reported_at TEXT)""")
 
 
 def commands(subparsers):
@@ -244,7 +259,7 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
             manifest["memory"]["quiet"] = setup["quiet_memory"]
     with tempfile.TemporaryDirectory(dir=bots, prefix=".draft-") as scratch:
         draft = Path(scratch) / "project"
-        shutil.copytree(root / "templates" / "persistent-bot", draft)
+        shutil.copytree(RUNTIME / "templates" / "persistent-bot", draft)
         if identifier != CHIEF:
             for skill in ("create-bot", "strategic-initiative"):
                 shutil.rmtree(draft / ".agents" / "skills" / skill)
@@ -263,6 +278,18 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
 
 
 def bootstrap(root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root != RUNTIME:
+        for name in ("codexos.py", "heartbeat.js", "dispatch-worker.js", "provision-bot.js", "docs"):
+            link = root / name
+            target = RUNTIME / name
+            try:
+                link.symlink_to(target, target_is_directory=name == "docs")
+            except FileExistsError:
+                if link.resolve() != target:
+                    raise ValueError(f"The fleet path {name} already exists. Choose a separate fleet directory")
+    for folder in ("work", "results"):
+        (root / folder).mkdir(exist_ok=True)
     for folder in ("memory", "workloads", "tasks", "events", "reports", "state"):
         (root / "shared" / folder).mkdir(parents=True, exist_ok=True)
     seeds = [_create(root, *seed, bootstrap=True) for seed in SEEDS]
@@ -273,7 +300,7 @@ def bootstrap(root):
             (project / folder).mkdir(parents=True, exist_ok=True)
         for name in ("MEMORY.md", "USER.md"):
             if not (project / name).exists():
-                contents = (root / "templates" / "persistent-bot" / name).read_bytes()
+                contents = (RUNTIME / "templates" / "persistent-bot" / name).read_bytes()
                 try:
                     with (project / name).open("xb") as target:
                         target.write(contents)
@@ -376,10 +403,6 @@ def _onboarding(project, chief, bot, thread):
 def _baseline_proofs(db, args, onboarding, project, primary, verified):
     if args.confirm_baseline is None and (not verified or not onboarding or "issue" in onboarding):
         return
-    db.execute("""CREATE TABLE IF NOT EXISTS bot_baseline_proofs (
-        bot TEXT NOT NULL, routine TEXT NOT NULL, path TEXT NOT NULL, chat TEXT NOT NULL,
-        project TEXT NOT NULL, revision TEXT NOT NULL, turn TEXT NOT NULL,
-        PRIMARY KEY (bot,routine))""")
     routines = (onboarding or {}).get("routines", [])
     if args.confirm_baseline is not None:
         chat, project_id, name, revision, turn = args.confirm_baseline
@@ -411,8 +434,6 @@ def provision(db, args, root, chief):
     if bot.get("parent") != CHIEF or bot.get("lifecycle") not in {"proposed", "active"}:
         raise ValueError("Select a proposed or active specialist belonging to this chief")
 
-    db.execute("""CREATE TABLE IF NOT EXISTS bot_provisioning (
-        bot TEXT PRIMARY KEY, candidate TEXT, verified INTEGER NOT NULL DEFAULT 0)""")
     attempt = db.execute("SELECT candidate, verified FROM bot_provisioning WHERE bot=?", (args.id,)).fetchone()
     candidate = attempt["candidate"] if attempt else None
     primary = bot.get("primary_thread")
@@ -452,7 +473,7 @@ def provision(db, args, root, chief):
 
 def _mailbox(args, root, bot):
     sender = bot.name
-    filename = root / "shared" / "state" / "mailbox.sqlite"
+    filename = root / MAILBOX
     if args.mail_action == "assign":
         if sender != CHIEF:
             raise ValueError("Only the Chief of Staff assigns specialist work")
@@ -466,51 +487,44 @@ def _mailbox(args, root, bot):
     if args.mail_action == "report" and (not args.evidence.strip() or len(args.evidence) > 4000):
         raise ValueError("Supply a concise evidence reference of up to 4000 characters")
 
-    connection = sqlite3.connect(filename, timeout=5)
-    connection.row_factory = sqlite3.Row
-    try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute("""CREATE TABLE IF NOT EXISTS assignments (
-                key TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
-                objective TEXT NOT NULL, evidence TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                reported_at TEXT)""")
-            if args.mail_action == "list":
-                rows = connection.execute("""SELECT * FROM assignments WHERE sender=? OR recipient=?
-                    ORDER BY created_at DESC, key LIMIT 100 OFFSET ?""", (sender, sender, max(0, args.offset)))
-                return [dict(row) for row in rows]
+    listing = args.mail_action == "list"
+    if listing and not filename.exists():
+        return []
+    with storage.connect(filename, install_mailbox, write=not listing) as connection:
+        if listing:
+            rows = connection.execute("""SELECT * FROM assignments WHERE sender=? OR recipient=?
+                ORDER BY created_at DESC, key LIMIT 100 OFFSET ?""", (sender, sender, max(0, args.offset)))
+            return [dict(row) for row in rows]
 
-            if args.mail_action == "assign":
-                connection.execute("""INSERT INTO assignments(key,sender,recipient,objective)
-                    VALUES (?,?,?,?) ON CONFLICT(key) DO NOTHING""",
-                                   (args.key, sender, args.to, args.objective))
-            row = connection.execute("SELECT * FROM assignments WHERE key=?", (args.key,)).fetchone()
-            if args.mail_action == "assign":
-                if (row["sender"], row["recipient"], row["objective"]) != (sender, args.to, args.objective):
-                    raise ValueError("This assignment key is already in use")
-            else:
-                if row is None or row["recipient"] != sender:
-                    raise ValueError("No matching assignment for this specialist")
-                if row["evidence"] is not None and row["evidence"] != args.evidence:
-                    raise ValueError("The assignment already has a different report")
-                connection.execute("""UPDATE assignments SET evidence=?, reported_at=CURRENT_TIMESTAMP
-                    WHERE key=? AND evidence IS NULL""", (args.evidence, args.key))
-            return dict(connection.execute("SELECT * FROM assignments WHERE key=?", (args.key,)).fetchone())
-    finally:
-        connection.close()
+        if args.mail_action == "assign":
+            connection.execute("""INSERT INTO assignments(key,sender,recipient,objective)
+                VALUES (?,?,?,?) ON CONFLICT(key) DO NOTHING""",
+                               (args.key, sender, args.to, args.objective))
+        row = connection.execute("SELECT * FROM assignments WHERE key=?", (args.key,)).fetchone()
+        if args.mail_action == "assign":
+            if (row["sender"], row["recipient"], row["objective"]) != (sender, args.to, args.objective):
+                raise ValueError("This assignment key is already in use")
+        else:
+            if row is None or row["recipient"] != sender:
+                raise ValueError("No matching assignment for this specialist")
+            if row["evidence"] is not None and row["evidence"] != args.evidence:
+                raise ValueError("The assignment already has a different report")
+            connection.execute("""UPDATE assignments SET evidence=?, reported_at=CURRENT_TIMESTAMP
+                WHERE key=? AND evidence IS NULL""", (args.evidence, args.key))
+        return dict(connection.execute("SELECT * FROM assignments WHERE key=?", (args.key,)).fetchone())
 
 
 def deliveries(db, root, bot):
     """Advance a private cursor through local assignments and replies in commit order."""
-    mailbox = root / "shared" / "state" / "mailbox.sqlite"
+    mailbox = root / MAILBOX
     if not mailbox.is_file():
         return []
-    db.execute("""CREATE TABLE IF NOT EXISTS mailbox_seen (key TEXT PRIMARY KEY)""")
-    # Attach read-only so the cursor and selected keys can be joined in one bounded query.
-    db.execute("ATTACH DATABASE ? AS shared_mail", (mailbox.as_uri() + "?mode=ro",))
-    rows = [dict(row) for row in db.execute("""SELECT a.key,a.sender,a.recipient,a.objective,a.evidence
-        FROM shared_mail.assignments a LEFT JOIN mailbox_seen s USING(key)
-        WHERE s.key IS NULL AND ((recipient=? AND evidence IS NULL) OR
-              (sender=? AND evidence IS NOT NULL)) ORDER BY a.rowid LIMIT 5""", (bot.name, bot.name))]
+    with storage.connect(mailbox, install_mailbox):
+        # Attach read-only so the cursor and selected keys can be joined in one bounded query.
+        db.execute("ATTACH DATABASE ? AS shared_mail", (mailbox.as_uri() + "?mode=ro",))
+        rows = [dict(row) for row in db.execute("""SELECT a.key,a.sender,a.recipient,a.objective,a.evidence
+            FROM shared_mail.assignments a LEFT JOIN mailbox_seen s USING(key)
+            WHERE s.key IS NULL AND ((recipient=? AND evidence IS NULL) OR
+                  (sender=? AND evidence IS NOT NULL)) ORDER BY a.rowid LIMIT 5""", (bot.name, bot.name))]
     db.executemany("INSERT INTO mailbox_seen(key) VALUES(?)", ((r["key"],) for r in rows))
     return rows

@@ -175,7 +175,8 @@
             const marker = "CodexOS heartbeat verified: " + id + " " + revision;
             const scheduledPrompt = [
                 "CodexOS delegated heartbeat for " + id + " (" + revision + ").",
-                "Run the checked-in ../../heartbeat.js once in desktop code mode with tools, the bot's absolute project path, and {automationId: ID} from this native wakeup's automation_id.",
+                "Use the bot's absolute project path as workdir. In desktop code mode, use tools.exec_command with that workdir to read ../../heartbeat.js into script.",
+                "Run await eval(script.output)(tools, workdir, {automationId}) once, with automationId set to this native wakeup's automation_id.",
                 "The dispatcher handles due work. Report any actionable dispatch problem and otherwise end quietly.",
                 "If the dispatcher returns first_tick: true, record this exact line: " + marker,
             ].join("\n");

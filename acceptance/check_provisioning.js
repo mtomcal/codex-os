@@ -141,6 +141,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     const proposal = await dispatcher.run();
     assert.equal(proposal.status, "schedule_approval_pending");
     assert.equal(proposal.schedule.minutes, 15);
+    assert.match(proposal.scheduledPrompt, /\(tools, workdir, \{automationId\}\)/);
     const saved = {...proposal.schedule, approval: "operator authorization for schedule"};
     reviews.dispatcher = {revision: proposal.revision, schedule: saved};
     saveDispatcher(proposal);
@@ -707,6 +708,23 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     const carried = ready("pending-across-approval").id;
     const oldBinding = runCLI("schedule", "status");
     assert.equal(oldBinding.verified_turn, laterTick.id);
+    for (const path of [join(fleet, "heartbeat.js"), join(fleet, "codexos.py"), join(projectDir, "AGENTS.md")]) {
+        const original = readFileSync(path, "utf8");
+        const suffix = path.endsWith(".js") ? "// Fixture revision" : "# Fixture revision";
+        try {
+            writeFileSync(path, original + "\n" + suffix + "\n");
+            const changed = await dispatcher.run();
+            assert.equal(changed.status, "schedule_approval_pending");
+            assert.match(changed.revision, /^[a-f0-9]{64}$/);
+            assert.notEqual(changed.revision, proposal.revision);
+            assert.deepEqual(runCLI("schedule", "status"), {});
+            assert.throws(() => bind(saved.id), /must match .* plan revision/);
+            assert.equal(await pulse(), null);
+        } finally {
+            writeFileSync(path, original);
+        }
+        assert.equal(runCLI("schedule", "status").plan, proposal.revision);
+    }
     // Leave the operating window while editing and reapproving the same workload.
     advance("2026-12-01T01:05:00Z");
     const routineFile = join(projectDir, "routines/arrival.md");

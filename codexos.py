@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -15,6 +16,7 @@ import ledger
 import monitor
 import release
 import scheduled
+import storage
 
 ROOT = Path(__file__).resolve().parent
 
@@ -82,8 +84,54 @@ def recover(db, args, bot):
             "quiet_memory": quiet_memory, "routine": routine, "schedule": schedule, **state}
 
 
-def main(argv=None, root=ROOT):
+def install(db):
+    for module in (ledger, monitor, dispatch, scheduled, fleet, briefing_gate):
+        module.install(db)
+
+
+def read_only(args):
+    command = args.command
+    if command in {"status", "source-list", "findings"}:
+        return True
+    if command == "briefing":
+        return not args.pending and args.delivered is None
+    if command == "memory":
+        return args.action in {"preferences", "list", "index"}
+    if command == "evidence":
+        return args.action == "resolve"
+    if command in ledger.STATES:
+        return (args.action in {"list", "show"}
+                or (args.action == "permissions" and args.plan is None and args.decisions is None))
+    if command == "dispatch":
+        return args.dispatch_action in {"list", "show"} or (
+            args.dispatch_action == "permissions" and args.decisions is None)
+    if command == "schedule":
+        return args.operation in {"status", "attempts"}
+    if command == "provision-bot":
+        return not (args.reserve or args.remember or args.activate or args.confirm_baseline)
+    return False
+
+
+def workspace_home(explicit):
+    if explicit is not None:
+        return Path(explicit).expanduser().resolve()
+    entry = Path(os.path.abspath(__file__))
+    if entry.parent != ROOT and entry.is_symlink():
+        return entry.parent.resolve()
+    configured = os.environ.get("CODEXOS_HOME")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if cwd.is_relative_to(ROOT / "bots"):
+        return ROOT
+    return (Path.home() / ".codex-os").resolve()
+
+
+def main(argv=None, root=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument("--home", type=Path, help="Fleet directory (default: CODEXOS_HOME or ~/.codex-os)")
+    location.add_argument("--root", type=Path, help="Use an explicit legacy fleet directory")
     parser.add_argument("--bot", help="Bot project ID (defaults to the current bot, or chief-of-staff)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="Prepare proposed projects and shared directories")
@@ -96,71 +144,74 @@ def main(argv=None, root=ROOT):
     for module in (fleet, ledger, monitor, dispatch, scheduled, release):
         module.commands(sub)
     args = parser.parse_args(argv)
-    if args.command == "init":
-        return [record["id"] for record in fleet.bootstrap(root)]
     if args.command == "release":
         return release.verify(args)
+    root = workspace_home(args.home or args.root or root)
+    if args.command == "init":
+        return [record["id"] for record in fleet.bootstrap(root)]
     bot = select_bot(root, args.bot)
     if args.command in {"mailbox", "create-bot", "fleet-list"}:
         return fleet.run(None, args, root, bot)
     folder = bot / "state"
     database = folder / "agent.sqlite3"
-    memory_index = args.command == "memory" and args.action == "index"
-    if args.command == "evidence" or memory_index:
-        if (folder.is_symlink() or database.is_symlink()
-                or (database.exists() and not database.is_file())):
-            raise ValueError("expected a local bot state directory and database")
-    if memory_index:
+    if (folder.is_symlink() or database.is_symlink()
+            or (database.exists() and not database.is_file())):
+        raise ValueError("expected a local bot state directory and database")
+    if args.command == "memory" and args.action == "index":
         if not database.exists():
             return ledger.memory_index()
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(storage.open_database(database, "ro")) as db:
             return ledger.memory_index(db)
-    folder.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(database, timeout=5, uri=True)) as db, db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("BEGIN IMMEDIATE")
-        for module in (ledger, monitor, dispatch, scheduled):
-            module.install(db)
-        if args.command == "status":
-            return {"bot": bot.name, "database": str(folder / "agent.sqlite3"),
-                    "integrity": db.execute("PRAGMA quick_check").fetchone()[0],
-                    "sources": db.execute("SELECT count(*) FROM monitor_sources").fetchone()[0]}
-        if args.command == "state" and args.operation == "recover":
-            return recover(db, args, bot)
-        if args.command in {"schedule", "state"}:
-            return scheduled.run(db, args, bot)
-        if args.command == "dispatch":
-            return dispatch.run(db, args, root, bot)
-        if args.command == "provision-bot":
-            return fleet.provision(db, args, root, bot)
-        if args.command == "briefing":
-            if args.pending or args.delivered is not None:
-                if args.period != "day":
-                    raise ValueError("Delivery tracking is for the daily briefing")
-                briefing_gate.install(db)
-                if args.delivered is not None:
-                    return briefing_gate.delivered(db, args.delivered)
-                return briefing_gate.stage(db, ledger.now())
-            return briefing(db, args.period)
-        if args.command == "heartbeat":
-            manifest = fleet._record(bot)
-            if not args.operations and (manifest.get("setup") or {}).get("delegated_heartbeat"):
+    if args.command == "state" and args.operation in {"recover", "snapshot"}:
+        with storage.connect(database, install) as db:
+            result = (recover(db, args, bot) if args.operation == "recover"
+                      else scheduled.primary_state(db, args, fleet._record(bot)))
+        with storage.connect(database, install, write=True) as db:
+            scheduled.record_observation(db, args, result)
+        return result
+    if args.command == "heartbeat" and not args.operations:
+        manifest = fleet._record(bot)
+        if (manifest.get("setup") or {}).get("delegated_heartbeat"):
+            with storage.connect(database, install) as db:
                 return scheduled.wakeup(db, bot, manifest)
-            findings = monitor.run(db, args, root, bot)
-            reminders = ledger.due(db)
-            messages = fleet.deliveries(db, root, bot)
-            workers = dispatch.pending(db)
-            cleanup = dispatch.cleanup_candidates(root, workers)
-            handoffs = dispatch.pending_handoffs(db)
-            if workers or findings or reminders or messages or handoffs:
-                return {"findings": findings or [], "commitments": reminders or [], "mailbox": messages,
-                        "workers_to_check": workers, "workers_to_archive": cleanup,
-                        "pending_handoffs": handoffs}
-            return None
-        if args.command in monitor.COMMANDS:
-            return monitor.run(db, args, root, bot)
-        return ledger.run(db, args, root, bot)
+    with storage.connect(database, install, write=not read_only(args)) as db:
+        return run(db, args, root, bot, database)
+
+
+def run(db, args, root, bot, database):
+    if args.command == "status":
+        return {"bot": bot.name, "database": str(database),
+                "integrity": db.execute("PRAGMA quick_check").fetchone()[0],
+                "sources": db.execute("SELECT count(*) FROM monitor_sources").fetchone()[0]}
+    if args.command in {"schedule", "state"}:
+        return scheduled.run(db, args, bot)
+    if args.command == "dispatch":
+        return dispatch.run(db, args, root, bot)
+    if args.command == "provision-bot":
+        return fleet.provision(db, args, root, bot)
+    if args.command == "briefing":
+        if args.pending or args.delivered is not None:
+            if args.period != "day":
+                raise ValueError("Delivery tracking is for the daily briefing")
+            if args.delivered is not None:
+                return briefing_gate.delivered(db, args.delivered)
+            return briefing_gate.stage(db, ledger.now())
+        return briefing(db, args.period)
+    if args.command == "heartbeat":
+        findings = monitor.run(db, args, root, bot)
+        reminders = ledger.due(db)
+        messages = fleet.deliveries(db, root, bot)
+        workers = dispatch.pending(db)
+        cleanup = dispatch.cleanup_candidates(root, workers)
+        handoffs = dispatch.pending_handoffs(db)
+        if workers or findings or reminders or messages or handoffs:
+            return {"findings": findings or [], "commitments": reminders or [], "mailbox": messages,
+                    "workers_to_check": workers, "workers_to_archive": cleanup,
+                    "pending_handoffs": handoffs}
+        return None
+    if args.command in monitor.COMMANDS:
+        return monitor.run(db, args, root, bot)
+    return ledger.run(db, args, root, bot)
 
 
 if __name__ == "__main__":

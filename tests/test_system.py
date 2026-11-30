@@ -24,7 +24,7 @@ class BotSession(unittest.TestCase):
         self.specialist = self.folder / "bots" / "eval-monitor"
 
     def call(self, *args, cwd=None):
-        process = subprocess.run([sys.executable, str(self.folder / "codexos.py"), *args],
+        process = subprocess.run([sys.executable, str(self.folder / "codexos.py"), "--root", str(self.folder), *args],
                                  cwd=cwd or self.folder, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout) if process.stdout else None
@@ -42,7 +42,7 @@ class BotSession(unittest.TestCase):
         publish(1, 90)
         self.assertIsNone(self.call("heartbeat", cwd=self.chief))
         publish(2, 80)
-        cli = [sys.executable, "../../codexos.py", "heartbeat"]
+        cli = [sys.executable, "../../codexos.py", "--root", str(self.folder), "heartbeat"]
         children = [subprocess.Popen(cli, cwd=self.chief, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True) for _ in range(3)]
         alerts = []

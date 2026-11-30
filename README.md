@@ -22,4 +22,4 @@ From the repository root, run `python3 acceptance/run.py`. See [testing](docs/te
 | Compare a proposed monitoring change against reviewed cases | [Candidate evaluation](docs/candidate-evaluation.md) |
 | Understand state ownership, permissions and recovery | [Architecture](docs/architecture.md) and [trust and recovery](docs/threat-model.md) |
 
-Git tracks the framework, templates and synthetic tests. Your bot projects, shared state, local evidence and test results stay in the checkout’s ignored directories. Keep raw conversations and credentials in their tool-owned storage.
+Git tracks the framework, templates and synthetic tests. Your bot projects, shared state, local evidence and test results stay in your local fleet directory. Keep raw conversations and credentials in their tool-owned storage.
