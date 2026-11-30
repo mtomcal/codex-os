@@ -1,5 +1,6 @@
 """Run the fleet acceptance suite; save optional results outside disposable test fleets."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ def standard_jobs(out):
         ("Fleet unit and integration tests", ["-m", "unittest", "discover", "-s", "tests", "-v"]),
         ("Disposable bot creation and teardown", ["acceptance/check_cleanup.py"]),
         ("Guided setup and resumable desktop bot provisioning", ["acceptance/check_provisioning.py"]),
+        ("Stand-in Codex native tool contract and fault hooks", ["acceptance/check_fake_host.py"]),
         ("Delegated worker archive requirements", ["acceptance/check_worker_archive.py"]),
         ("Fleet storage and workspace isolation", ["acceptance/check_storage.py"]),
         ("Ordinary turn recovery after context loss", ["acceptance/check_recovery.py"]),
@@ -42,6 +44,11 @@ def checkout():
     return {"head": head, "tree": tree, "clean": clean}
 
 
+def run_job(argv):
+    return subprocess.run([sys.executable, *argv], cwd=ROOT, capture_output=True, text=True,
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, help="create a new directory for this replay's evidence")
@@ -64,15 +71,15 @@ def main():
         if args.notification_evidence:
             jobs.append(("Worker completion notification", ["acceptance/grade_notification.py", str(args.notification_evidence.resolve())]))
         result = []
-        for index, (label, argv) in enumerate(jobs, 1):
-            run = subprocess.run([sys.executable, *argv], cwd=ROOT, capture_output=True, text=True,
-                                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-            log = out / f"{index}.txt"
-            log.write_text(run.stdout + run.stderr)
-            print(f"{'PASS' if run.returncode == 0 else 'FAIL'}  {label}", flush=True)
-            if run.returncode:
-                print(log.read_text()[-3000:], file=sys.stderr)
-            result.append({"check": label, "exit": run.returncode, "log": log.name})
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            runs = pool.map(run_job, (argv for _, argv in jobs))
+            for index, ((label, _), run) in enumerate(zip(jobs, runs), 1):
+                log = out / f"{index}.txt"
+                log.write_text(run.stdout + run.stderr)
+                print(f"{'PASS' if run.returncode == 0 else 'FAIL'}  {label}", flush=True)
+                if run.returncode:
+                    print(log.read_text()[-3000:], file=sys.stderr)
+                result.append({"check": label, "exit": run.returncode, "log": log.name})
         (out/"summary.json").write_text(json.dumps(result, indent=2)+"\n")
         failed = any(check["exit"] for check in result)
         if started:
