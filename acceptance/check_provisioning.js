@@ -815,11 +815,11 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(snapshot().pending.length, 0);
 }
 
-async function checkPhase3({choices, scope, setupFile, saveSetup}) {
+async function checkDispatcherReflectionRecovery({choices, scope, setupFile, saveSetup}) {
     const window = {days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], start: "00:00", end: "24:00"};
     saveSetup({...choices, ...scope, routines: [{id: "reflect", mode: "event"}],
         delegated_heartbeat: {window, timezone: "UTC", scope: "Review fixture memory.", dispatcher_ticks: 12}});
-    const trial = scenario("phase-three", setupFile);
+    const trial = scenario("dispatcher-reflection", setupFile);
     const {project, chat} = trial;
     const workdir = project.path;
     trial.saveManifest({...trial.manifest(), primary_thread: chatId, lifecycle: "active"});
@@ -835,7 +835,7 @@ async function checkPhase3({choices, scope, setupFile, saveSetup}) {
     const fake = fakeHost({projects: [project], primaryThreadId: chatId, execCommand: async ({cmd}) => {
         try {
             const output = execFileSync("/bin/sh", ["-c", 'exec "$1" -c "$2" "$3" ' + cmd.slice("python3 ".length),
-                "phase-three", python, entry, String(clock)], {cwd: workdir, encoding: "utf8",
+                "dispatcher-reflection", python, entry, String(clock)], {cwd: workdir, encoding: "utf8",
                 env: {...process.env, PYTHONPATH: fleet}, stdio: "pipe"});
             return {exit_code: 0, output};
         } catch (error) {
@@ -859,7 +859,7 @@ async function checkPhase3({choices, scope, setupFile, saveSetup}) {
     fake.setDelegationSource(dispatcherThreadId);
     const {id: automationId} = await result("automation_update",
         {mode: "create", targetThreadId: dispatcherThreadId, status: "ACTIVE", prompt: "Fixture wakeup"});
-    const {revision} = cli("provision-bot", "phase-three").onboarding.dispatcher;
+    const {revision} = cli("provision-bot", "dispatcher-reflection").onboarding.dispatcher;
     const binding = ["--automation", automationId, "--project", projectId, "--chat", chatId,
         "--dispatcher-thread", dispatcherThreadId, "--plan", revision];
     assert.throws(() => run("schedule", "bind", ...binding.map(arg => arg === dispatcherThreadId ? chatId : arg),
@@ -1350,7 +1350,7 @@ async function check() {
 
     await checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, manualTurn});
     await checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, manualTurn}, true);
-    await checkPhase3({choices, scope, setupFile, saveSetup});
+    await checkDispatcherReflectionRecovery({choices, scope, setupFile, saveSetup});
 
     const lost = scenario("lost-acknowledgement");
     lost.plan.loseLaunchReply = true;

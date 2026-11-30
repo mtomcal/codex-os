@@ -1,0 +1,121 @@
+"""Check naming diagnostics against Git-tracked files and the real checkout."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from quality import check_non_durable_ids, find_non_durable_ids
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class NonDurableIdsTest(unittest.TestCase):
+    def tracked_fixture(self, files):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        subprocess.run(["git", "init", "--quiet", "--template="], cwd=root, check=True)
+        for file, content in files.items():
+            path = root / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+        subprocess.run(["git", "add", "--force", "--", "."], cwd=root, check=True)
+        return root
+
+    def test_tracked_paths_report_each_id_including_parent_directories(self):
+        root = self.tracked_fixture({
+            "formal/phase-1.tla": "",
+            "docs/s4/notes-ABC-123.txt": "",
+            "proof/notes-m4a.txt": "",
+        })
+        (root / "untracked-s6a.md").write_text("Sprint 3")
+
+        self.assertEqual(check_non_durable_ids(root), [
+            "docs/s4/notes-ABC-123.txt: non-durable ID in path: s4",
+            "docs/s4/notes-ABC-123.txt: non-durable ID in path: ABC-123",
+            "formal/phase-1.tla: non-durable ID in path: phase-1",
+            "proof/notes-m4a.txt: non-durable ID in path: m4a",
+        ])
+
+    def test_tracked_text_reports_path_line_and_original_id_in_order(self):
+        root = self.tracked_fixture({
+            ".agents/skills/verify/SKILL.md": "# Milestone m1\n# Sprint 3",
+            "docs/notes.txt": "Overview\r\nphase 2 and issue-42\rJiRa-99\nPhase 3",
+            "tests/example.py": "s4, s6a = 0, 1\n# Fix-2",
+        })
+
+        self.assertEqual(check_non_durable_ids(root), [
+            ".agents/skills/verify/SKILL.md:1: non-durable ID: Milestone m1",
+            ".agents/skills/verify/SKILL.md:2: non-durable ID: Sprint 3",
+            "docs/notes.txt:2: non-durable ID: phase 2",
+            "docs/notes.txt:2: non-durable ID: issue-42",
+            "docs/notes.txt:3: non-durable ID: JiRa-99",
+            "docs/notes.txt:4: non-durable ID: Phase 3",
+            "tests/example.py:1: non-durable ID: s4",
+            "tests/example.py:1: non-durable ID: s6a",
+            "tests/example.py:2: non-durable ID: Fix-2",
+        ])
+
+    def test_lowercase_names_pass_alongside_uppercase_keys_and_planning_labels(self):
+        ordinary = ["next-1", "count-1", "col-2", "step-1", "rank-1", "eng-42", "Eng-42", "pr-42"]
+        root = self.tracked_fixture({
+            **{f"scripts/{name}.txt": "" for name in ordinary},
+            "docs/notes.md": " ".join(ordinary) + "\nENG-42 s4 PROJ-123 m4a slice-6a phase-1 FIX-3 PR-42",
+            "scripts/math.py": "total = (next-1) + (count-1) + (col-2) + (step-1) + (rank-1)",
+        })
+
+        self.assertEqual(check_non_durable_ids(root), [
+            "docs/notes.md:2: non-durable ID: ENG-42",
+            "docs/notes.md:2: non-durable ID: s4",
+            "docs/notes.md:2: non-durable ID: PROJ-123",
+            "docs/notes.md:2: non-durable ID: m4a",
+            "docs/notes.md:2: non-durable ID: slice-6a",
+            "docs/notes.md:2: non-durable ID: phase-1",
+            "docs/notes.md:2: non-durable ID: FIX-3",
+            "docs/notes.md:2: non-durable ID: PR-42",
+        ])
+
+    def test_supported_planning_forms_and_tracker_suffixes(self):
+        identifiers = [
+            "phase1", "slice_4", "sprint-3", "epic-4", "wave-2", "ticket-7", "milestone-2",
+            "milestone 2", "s6b-1", "FIX-3-2", "TEAM7-42", "ſlice-6a",
+        ]
+        self.assertEqual(find_non_durable_ids(", ".join(identifiers)), identifiers)
+        self.assertEqual(find_non_durable_ids("phase1-2a"), ["phase1"])
+
+    def test_technical_names_and_glued_identifiers_pass(self):
+        root = self.tracked_fixture({
+            "acceptance/cases-v1.json": '{"milestone": "milestone-arrived", "phase": "final_answer"}',
+            "docs/RFC-9110.md": (
+                "ANSI-1 ECMA-262 ES-2022 HTTP-2 IEC-62304 IEEE-754 ISO-8601 NIST-800 RFC-9110 "
+                "SHA-256 TLS-1 UTF-8 WCAG-2\n9e4beabe567328883fc95b2fa05bf8e7f77723ab and v1/v2"
+            ),
+            "scripts/names.txt": (
+                "phase2Value s4value m4a_ xs4 és4 phaseé1 s4\u0301 s4$ $s4 "
+                "s4\u200c \u200ds4 éENG-42 ENG-42\u0301"
+            ),
+        })
+
+        self.assertEqual(check_non_durable_ids(root), [])
+        self.assertEqual(find_non_durable_ids("«s4» ²m4a"), ["s4", "m4a"])
+
+    def test_ignored_content_and_dependency_paths(self):
+        root = self.tracked_fixture({
+            "node_modules/s4/index.js": "s6a",
+            "vendor/node_modules/ABC-123/index.js": "s6a",
+            "quality.py": "# PROJ-123",
+            "tests/test_quality.py": "# m4a",
+            "nul.bin": b"s4\0",
+            "control.bin": b"phase-1\x01",
+            "invalid-utf8.bin": b"phase-1\xff",
+            "document.pdf": "s4",
+            "document.dat": b"%PDF-1.5\ns4",
+        })
+
+        self.assertEqual(check_non_durable_ids(root), [])
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
+    def test_real_checkout_uses_durable_names(self):
+        diagnostics = check_non_durable_ids(ROOT)
+        self.assertEqual(diagnostics, [], "\n".join(diagnostics))
