@@ -38,7 +38,7 @@ class Replay:
 
     def cli(self, *args, bot=LAB, rejected=None, raw=False):
         cwd = self.root / "bots" / bot if bot else self.root
-        p = subprocess.run([sys.executable, str(self.root / "codexos.py"), *args], cwd=cwd,
+        p = subprocess.run([sys.executable, str(self.root / "codexos.py"), "--root", str(self.root), *args], cwd=cwd,
                            capture_output=True, timeout=15, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         step = {"cwd": str(cwd.relative_to(self.root)), "args": args, "exit": p.returncode}
         self.result["commands"].append(step)
@@ -372,6 +372,7 @@ def durable_memory_index(r):
     r.cli("memory", "add", "expired", "Expired record", "--source", "operator", "--evidence", "test",
           "--expires", "2020-01-01T00:00:00Z")
     current_paths = set(r.bot.rglob("*"))
+    wal_paths = {database.with_name(database.name + suffix) for suffix in ("-wal", "-shm")}
     before = database.read_bytes()
     view = index()
     history = r.cli("memory", "list", "--all", "--key", "release-platform")
@@ -383,7 +384,7 @@ def durable_memory_index(r):
             [(3, "active"), (2, "archived"), (1, "archived")])
     r.check("Rendering the index creates no second store and preserves the notes and database", True,
             before == database.read_bytes() and authored == notes.read_bytes()
-            and current_paths == set(r.bot.rglob("*")))
+            and current_paths.symmetric_difference(r.bot.rglob("*")) <= wal_paths)
 
 
 def receipt_archival(r):

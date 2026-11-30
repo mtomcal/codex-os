@@ -15,7 +15,7 @@ async function replay(root) {
         copyFileSync(join(source, name), join(root, name));
     }
     cpSync(join(source, "templates"), join(root, "templates"), {recursive: true});
-    const run = (cwd, args) => spawnSync("python3", [join(root, "codexos.py"), ...args], {cwd, encoding: "utf8"});
+    const run = (cwd, args) => spawnSync("python3", [join(root, "codexos.py"), "--root", root, ...args], {cwd, encoding: "utf8"});
     const init = run(root, ["init"]);
     assert.equal(init.status, 0, init.stderr);
     const project = join(root, "bots", "chief-of-staff");

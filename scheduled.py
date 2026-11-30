@@ -163,9 +163,14 @@ def plan(bot, manifest):
         routines.append(dict(routine, file=file, files=hashes))
     if not routines:
         raise ValueError("A delegated heartbeat needs scheduled or event-driven work")
-    # Include the approved sources and capabilities in the identity. An edit needs a new review.
+    runtime = bot.parent.parent
+    instructions = bot / "AGENTS.md"
+    if instructions.resolve() != instructions or not instructions.is_file():
+        raise ValueError("Restore AGENTS.md")
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in (runtime / "heartbeat.js", runtime / "codexos.py", instructions)}
     definition = [config, routines, manifest["approved_sources"], manifest["capabilities"],
-                  manifest["max_delegation_depth"], setup["approval"]]
+                  manifest["max_delegation_depth"], setup["approval"], hashes]
     revision = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
     return dict(config, revision=revision, routines=routines)
 
@@ -242,8 +247,7 @@ def primary_state(db, args, manifest):
     if not THREAD.fullmatch(args.chat) or args.chat != manifest.get("primary_thread"):
         raise ValueError("Use the registered primary chat")
     current = current_revision(db)
-    row = db.execute("SELECT revision FROM schedule_ack WHERE chat=?", (args.chat,)).fetchone()
-    acknowledged = row["revision"] if row else 0
+    acknowledged = acknowledged_revision(db, args.chat)
     if args.operation == "ack":
         require_observed(db, args.chat, args.revision)
         db.execute("""INSERT INTO schedule_ack VALUES (?,?) ON CONFLICT(chat)
@@ -260,14 +264,24 @@ def primary_state(db, args, manifest):
     changes = [dict(row) for row in db.execute(
         "SELECT * FROM schedule_updates WHERE revision>? ORDER BY revision LIMIT 20", (after,))]
     cursor = changes[-1]["revision"] if changes and changes[-1]["revision"] < current else None
-    db.execute("""INSERT INTO schedule_observation VALUES (?,?,?) ON CONFLICT(chat)
-               DO UPDATE SET revision=excluded.revision,through_revision=excluded.through_revision""",
-               (args.chat, current, current if cursor is None else cursor))
     occurrences = [dict(row) for row in db.execute("""SELECT id,routine,due,event,evidence,state,attempt,worker,receipt
         FROM schedule_occurrences ORDER BY state='review' DESC,changed DESC,id LIMIT 20""")]
     attempts = attempt_history(db, None)
     return {"revision": current, "acknowledged": acknowledged, "pending": changes, "next_after": cursor,
             "occurrences": occurrences, "attempts": attempts, **ledger.summary(db)}
+
+
+def record_observation(db, args, snapshot):
+    revision = snapshot["revision"]
+    if args.after is not None:
+        seen = observation(db, args.chat)
+        if seen is None or tuple(seen) != (revision, args.after):
+            raise ValueError("State cursor changed or skipped a page. Reload the primary snapshot")
+    if current_revision(db) != revision or acknowledged_revision(db, args.chat) != snapshot["acknowledged"]:
+        raise ValueError("State revision or acknowledgement changed. Reload the primary snapshot")
+    db.execute("""INSERT INTO schedule_observation VALUES (?,?,?) ON CONFLICT(chat)
+               DO UPDATE SET revision=excluded.revision,through_revision=excluded.through_revision""",
+               (args.chat, revision, snapshot["next_after"] or revision))
 
 
 def attempt_history(db, occurrence):
@@ -280,6 +294,11 @@ def attempt_history(db, occurrence):
         query, params = f"""SELECT {fields} FROM schedule_attempts WHERE archived IS NULL
             ORDER BY rowid DESC LIMIT 20""", ()
     return [dict(row) for row in db.execute(query, params)]
+
+
+def acknowledged_revision(db, chat):
+    row = db.execute("SELECT revision FROM schedule_ack WHERE chat=?", (chat,)).fetchone()
+    return row["revision"] if row else 0
 
 
 def observation(db, chat):
@@ -384,7 +403,6 @@ def tick(db, config, binding, now):
     briefing_ready = False
     if gated:
         today = local_midnight(zone, now)
-        briefing_gate.install(db)
         briefing_ready = any(briefing_gate.pending(db, now, limit=1))
         if not briefing_ready:
             for row in db.execute("""SELECT id FROM schedule_occurrences WHERE plan=?
@@ -510,7 +528,6 @@ def change_occurrence(db, args, config, binding, now):
     state, worker, receipt = row["state"], row["worker"], row["receipt"]
     if action == "request-worker":
         if row["routine"] in briefing_routines(config):
-            briefing_gate.install(db)
             if not any(briefing_gate.pending(db, now, limit=1)):
                 defer_quiet_briefing(db, now, row["id"])
                 return {"launch": False}

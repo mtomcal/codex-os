@@ -2,12 +2,12 @@
 
 Proposed trigger: Every 30 minutes within the operator's agreed work window. The operator reviews the schedule and selects the time zone before activation.
 
-Run the checked-in desktop heartbeat from this bot directory using the Codex code-mode tool. It calls the fleet CLI, checks native worker status, and performs the archive and confirmation steps. Use the actual bot directory for `workdir` if the chat runs elsewhere.
+Run the checked-in desktop heartbeat from this bot directory using the Codex code-mode tool. It calls the fleet CLI, checks native worker status, and performs the archive and confirmation steps. Set `workdir` to the absolute bot project path. For a native wakeup, set `automationId` to its `automation_id`. For a manual legacy heartbeat, use `undefined`.
 
 ```js
-const script = await tools.exec_command({cmd: "cat ../../heartbeat.js"});
+const script = await tools.exec_command({cmd: "cat ../../heartbeat.js", workdir});
 if (script.exit_code !== 0) throw Error("Could not read the fleet heartbeat");
-const pulse = await eval(script.output)(tools);
+const pulse = await eval(script.output)(tools, workdir, {automationId});
 if (pulse) text(pulse);
 ```
 

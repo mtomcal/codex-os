@@ -17,6 +17,7 @@ def standard_jobs(out):
         ("Disposable bot creation and teardown", ["acceptance/check_cleanup.py"]),
         ("Guided setup and resumable desktop bot provisioning", ["acceptance/check_provisioning.py"]),
         ("Delegated worker archive requirements", ["acceptance/check_worker_archive.py"]),
+        ("Fleet storage and workspace isolation", ["acceptance/check_storage.py"]),
         ("Ordinary turn recovery after context loss", ["acceptance/check_recovery.py"]),
         ("Published PR release receipt", ["acceptance/check_release.py"]),
         ("Fresh fleet CLI replay", ["acceptance/replay.py", "--output", str(out/"fleet.json")]),

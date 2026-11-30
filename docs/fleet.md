@@ -2,6 +2,12 @@
 
 The factory creates a durable project directory and an inactive routine proposal. Each `bots/<id>/bot.json` describes one project. From the Chief of Staff directory, run `python3 ../../codexos.py fleet-list` to inspect the current fleet. Manifest listings describe local proposals. Check the native Codex project and schedule for deployment status.
 
+## Choose the fleet directory
+
+Run `python3 codexos.py init` from the checkout. The default fleet home is `~/.codex-os`. Set `CODEXOS_HOME` or pass `--home DIRECTORY` before the command to choose a different directory outside the checkout. Put bot projects in that directory's `bots/` so they do not inherit the checkout's maintainer instructions. The fleet home also contains `shared/`, `work/`, and `results/`.
+
+The fleet home links to the checkout's CLI, desktop adapters, and docs. From a bot directory, use `python3 ../../codexos.py` to select that bot and its fleet without setting `CODEXOS_HOME` in Codex. Use the same `--home` or environment variable when running commands directly from the checkout. To keep using an existing checkout-local fleet, pass `--root DIRECTORY` with the checkout path.
+
 ## Guide setup in the Chief of Staff chat
 
 1. Confirm a stable bot ID, display name, and one-sentence mission. Ask who will use the result or what voice they prefer.
@@ -57,12 +63,12 @@ The delegated heartbeat is the bot's only native schedule. Use `mode: "scheduled
 
 For an end-of-day routine, add `"gate": "daily-briefing"` to its scheduled `timing` with `"every_minutes": 1440`. A due slot stays quiet until the local ledger has new work, findings or an eligible human decision due. The dispatcher can pick up new input later the same day. At local midnight an untouched daily slot expires, including a claim that has yet to reach the native service. A worker already requested can still be recovered. See [daily briefing delivery](ledger.md#deliver-a-daily-briefing) for how the primary records which inputs were covered.
 
-From the Chief of Staff project, run the desktop check in the Codex code-mode tool. Use the Chief's absolute directory for `workdir` if the chat runs elsewhere.
+From the Chief of Staff project, run the desktop check in the Codex code-mode tool. Set `workdir` to the Chief's absolute project directory.
 
 ```js
-const script = await tools.exec_command({cmd: "cat ../../provision-bot.js"});
+const script = await tools.exec_command({cmd: "cat ../../provision-bot.js", workdir});
 if (script.exit_code !== 0) throw Error("Could not read the provisioning check");
-const result = await eval(script.output)(tools, undefined, "delivery-tracker");
+const result = await eval(script.output)(tools, workdir, "delivery-tracker");
 text(result);
 ```
 
@@ -78,7 +84,7 @@ When the check returns `schedule_binding_pending`, record the binding from the b
 python3 ../../codexos.py schedule bind --automation AUTOMATION_ID --project PROJECT_ID --chat CHAT_ID --plan REVISION --approval 'Operator authorization reference'
 ```
 
-Record `first_turn` and `first_review` after the approved automation completes a usable tick. The check matches the automation ID, exact prompt, dispatcher marker, and tick completion timestamp against that native turn. Reuse the same schedule on resume. A changed worker scope, routine file or skill changes the plan revision and requires renewed review before dispatch.
+Record `first_turn` and `first_review` after the approved automation completes a usable tick. The check matches the automation ID, exact prompt, dispatcher marker, and tick completion timestamp against that native turn. Reuse the same schedule on resume. Changes to the approved scope, routine files, skills, `heartbeat.js`, `codexos.py`, or the bot's `AGENTS.md` require renewed approval before dispatch.
 
 From an authorized producer or operator workflow, record event readiness using `python3 ../../codexos.py schedule ready ROUTINE EVENT --evidence REFERENCE`. Reuse the event ID on retry. A revised approval carries unclaimed events forward for routines still configured for events. The same event ID preserves the outcome of any previous execution attempt.
 

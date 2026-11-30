@@ -35,6 +35,7 @@ class Recovery(unittest.TestCase):
         for source in ROOT.glob("*.py"):
             shutil.copyfile(source, fleet / source.name)
         shutil.copytree(ROOT / "templates", fleet / "templates")
+        shutil.copyfile(ROOT / "heartbeat.js", fleet / "heartbeat.js")
         bot = fleet / "bots" / "briefing-test"
         chief = bot.with_name("chief-of-staff")
         # Midnight in Phoenix on the fixture decision's due date.
@@ -43,7 +44,7 @@ class Recovery(unittest.TestCase):
 
         def cli(*args, cwd=bot):
             reply = subprocess.run(
-                [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), *args],
+                [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), "--root", str(fleet), *args],
                 cwd=cwd, capture_output=True, text=True,
                 env={**os.environ, "PYTHONPATH": str(fleet), "RECOVERY_TEST_CLOCK": str(clock)},
             )
@@ -154,6 +155,7 @@ class Recovery(unittest.TestCase):
         for source in ROOT.glob("*.py"):
             shutil.copyfile(source, fleet / source.name)
         shutil.copytree(ROOT / "templates", fleet / "templates")
+        shutil.copyfile(ROOT / "heartbeat.js", fleet / "heartbeat.js")
         bot = fleet / "bots" / "recovery-test"
         chief = bot.with_name("chief-of-staff")
         # Thursday at 16:00 in Phoenix, an hour before the weekday reflection.
@@ -162,7 +164,7 @@ class Recovery(unittest.TestCase):
 
         def run(*args, cwd=bot):
             return subprocess.run(
-                [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), *args],
+                [sys.executable, "-c", ENTRY, str(fleet / "codexos.py"), "--root", str(fleet), *args],
                 cwd=cwd, capture_output=True, text=True,
                 env={**os.environ, "PYTHONPATH": str(fleet),
                      "RECOVERY_TEST_CLOCK": str(start + day * 86400)},
