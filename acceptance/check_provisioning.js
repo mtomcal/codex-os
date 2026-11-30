@@ -5,6 +5,7 @@ const {promisify} = require("node:util");
 const {existsSync, readFileSync, writeFileSync, unlinkSync} = require("node:fs");
 const {join} = require("node:path");
 const recoveryFixture = require("./fixtures/desktop-worker-history.json");
+const {fakeHost} = require("./fake_host.js");
 const {historyCases, turnCases, itemCases} = require("./fixtures/worker-recovery-cases.js");
 const desktopHeartbeat = eval(readFileSync(join(__dirname, "../heartbeat.js"), "utf8"));
 const provisionBot = eval(readFileSync(join(__dirname, "../provision-bot.js"), "utf8"));
@@ -620,7 +621,6 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     recoveryHistory = ({archived}) => ({threads: archived ? [] : [interruptedChat], nextCursor: "repeated"});
     await pulse();
     assert.equal(attemptOf(interrupted, 1).worker, null, "A cursor loop cannot establish uniqueness");
-    let pages = 0;
     const creates = nativeLaunchCalls;
     async function assertRecoveryPending(shape) {
         await pulse();
@@ -682,13 +682,44 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         await assertRecoveryPending(shape);
     }
     recoveryDetail = undefined;
-    recoveryHistory = ({cursor}) => {
-        pages++;
-        return {threads: cursor ? [] : [interruptedChat], nextCursor: String(pages)};
+    const historyHost = fakeHost();
+    historyHost.seedThread({
+        thread: {...recoveryFixture.detail.thread, ...interruptedChat},
+        projectId,
+    });
+    historyHost.seedHistory(2999, {archived: true, project: nativeProject});
+    let archivedRows = 0;
+    let remainingCursor;
+    const listHistory = args => historyHost.tools.mcp__codex_app__list_threads({hostId, limit: 50, ...args});
+    const overflowDesktop = {
+        ...desktop,
+        async mcp__codex_app__list_threads(args) {
+            const reply = await listHistory(args);
+            if (args.archived) {
+                const page = JSON.parse(reply.content[0].text);
+                archivedRows += page.threads.length;
+                remainingCursor = page.nextCursor;
+            }
+            return reply;
+        },
     };
-    await pulse();
-    assert.equal(pages, 50, "A heartbeat bounds the history scan");
-    assert.equal(attemptOf(interrupted, 1).worker, null, "The page limit cannot establish uniqueness");
+    await desktopHeartbeat(overflowDesktop, projectDir, {automationId: saved.id});
+    const recoveredAtOverflow = attemptOf(interrupted, 1).worker;
+    assert.equal(archivedRows, 2500, "The current heartbeat exhausts its archive scan budget");
+    assert.ok(remainingCursor, "The 3,000-thread history still has unread rows");
+    let unreadRows = 0;
+    for (let cursor = remainingCursor; cursor !== null;) {
+        const {content: [{text}]} = await listHistory({archived: true, cursor});
+        const page = JSON.parse(text);
+        unreadRows += page.threads.length;
+        cursor = page.nextCursor;
+    }
+    assert.equal(unreadRows, 499);
+    assert.equal(recoveredAtOverflow, null, "Current recovery silently leaves the verified candidate unbound");
+    assert.equal(nativeLaunchCalls, creates, "The incomplete scan does not launch a duplicate worker");
+    assert.throws(() => assert.equal(recoveredAtOverflow, interrupted.worker), {code: "ERR_ASSERTION"},
+        "Staged Phase 3 recovery unexpectedly passed. Promote the assertion and retire the fault reproduction.");
+    console.log("STAGED Phase 3: bind the correct worker with 3,000 threads in native history");
     recoveryHistory = ({archived, cursor}) => archived
         ? {threads: [{...competitor, projectId: null}], nextCursor: null}
         : longHistory(false)({archived, cursor});
