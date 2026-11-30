@@ -74,6 +74,9 @@
     const validId = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
     const validKey = value => typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,79}$/.test(value);
 
+    const validAttempt = job => validId(job?.id) && Number.isSafeInteger(job.attempt) && job.attempt > 0;
+    const validClaim = job => validAttempt(job) && validId(job.token);
+
     function scheduledTitle(job) {
         return "CodexOS scheduled " + job.id + " attempt " + job.attempt;
     }
@@ -315,12 +318,13 @@
         const rotation = await cli("schedule rotate-claim " + thread);
         if (!rotation) return;
         let candidate = rotation.candidate;
-        if (!candidate) {
+        const needsCandidate = !candidate;
+        if (needsCandidate) {
+            if (!validId(rotation.launch) || !Number.isFinite(rotation.requested))
+                throw Error("Invalid dispatcher launch reservation");
             const title = "CodexOS Dispatcher " + rotation.launch;
             let create = rotation.create;
             if (!create) {
-                if (!validId(rotation.launch) || !Number.isFinite(rotation.requested))
-                    throw Error("Invalid dispatcher launch reservation");
                 const history = await nativeJson(tools.mcp__codex_app__list_threads,
                     {mode: "history", hostId: "local", archived: false, limit: 50});
                 validateHistoryPage(history, new Set(), new Set());
@@ -345,11 +349,11 @@
                     throw Error("Dispatcher launch returned a different project or host");
                 candidate = created.threadId;
             }
-            if (!validChat(candidate) || candidate === chat || candidate === thread)
-                throw Error("Invalid dispatcher candidate");
-            const saved = await cli(["schedule rotate-candidate", thread, rotation.launch, candidate].join(" "));
-            if (!saved) return;
         }
+        if (!validChat(candidate) || candidate === chat || candidate === thread)
+            throw Error("Invalid dispatcher candidate");
+        if (needsCandidate && !await cli(["schedule rotate-candidate", thread, rotation.launch, candidate].join(" ")))
+            return;
         const tool = tools.mcp__codex_app__automation_update;
         const current = await nativeJson(tool, {mode: "view", id: automation});
         if (current.id !== automation || ![thread, candidate].includes(current.targetThreadId))
@@ -396,6 +400,11 @@
         }
         const result = await cli("schedule tick" + binding);
         if (!result) return null;
+        if (typeof result.plan !== "string" || !/^[0-9a-f]{64}$/.test(result.plan) || !validId(result.generation))
+            throw Error("Invalid schedule tick binding");
+        if (![result.work, result.recover].every(rows => Array.isArray(rows) && rows.every(validClaim)) ||
+            ![result.workers, result.archives, result.alerts].every(rows => Array.isArray(rows) && rows.every(validAttempt)))
+            throw Error("Invalid scheduled attempt");
         const attention = new Map(result.alerts.map(job => [job.id, job.attempt]));
         const pendingLaunches = [];
         let recovered = [], recoveryErrors = [];
@@ -420,7 +429,7 @@
             const snapshot = await workerSnapshots(targets).catch(() => null);
             for (const job of batch) {
                 const turn = terminalTurn(snapshot, job);
-                if (!turn || !validId(job.id) || !validChat(job.worker) || !validKey(turn.id)) continue;
+                if (!turn || !validChat(job.worker) || !validKey(turn.id)) continue;
                 const outcome = await cli(["schedule terminal", job.id, job.worker, job.attempt, turn.id, turn.status].join(" "));
                 if (outcome.state === "review") attention.set(job.id, job.attempt);
             }
@@ -428,7 +437,7 @@
 
         for (const job of result.archives) {
             const {id, attempt, worker, host} = job;
-            if (!validId(id) || !validChat(worker) || host !== "local" || worker === chat) continue;
+            if (!validChat(worker) || host !== "local" || worker === chat) continue;
             try {
                 const alreadyArchived = await archived(worker, host);
                 const snapshot = await workerSnapshots([{threadId: worker, hostId: host}]);
