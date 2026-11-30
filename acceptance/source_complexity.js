@@ -19,7 +19,15 @@ function measure(source) {
     }
 
     const scores = [];
+    const requires = [];
     function visit(node, parent, current) {
+        if (node.type === "CallExpression" && node.callee.type === "Identifier" &&
+            node.callee.name === "require" && node.arguments.length === 1) {
+            const argument = node.arguments[0];
+            if (argument.type === "Literal" && typeof argument.value === "string") {
+                requires.push([node.loc.start.line, argument.value]);
+            }
+        }
         if (functions.has(node.type)) {
             const property = ["Property", "MethodDefinition", "PropertyDefinition"].includes(parent.type);
             const binding = parent.type === "VariableDeclarator" ? parent.id :
@@ -42,13 +50,13 @@ function measure(source) {
         }
     }
     visit(tree);
-    return scores;
+    return {functions: scores, requires};
 }
 
 const sources = JSON.parse(readFileSync(0, "utf8"));
 const results = sources.map(({file, source}) => {
     try {
-        return {file, functions: measure(source)};
+        return {file, ...measure(source)};
     } catch (error) {
         return {file, error: error.message};
     }

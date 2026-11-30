@@ -1,10 +1,12 @@
 """Check quality diagnostics against Git-tracked files and the real checkout."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from quality import (
+    DOMAINS,
     check_cyclomatic_complexity,
     check_non_durable_ids,
     check_source_file_sizes,
@@ -225,3 +227,78 @@ class SourceQualityTest(TrackedFixtureTest):
     def test_real_checkout_stays_within_source_limits(self):
         diagnostics = check_source_file_sizes(ROOT) + check_cyclomatic_complexity(ROOT)
         self.assertEqual(diagnostics, [], "\n".join(diagnostics))
+
+
+class ImportBoundaryTest(TrackedFixtureTest):
+    def run_quality(self, files):
+        root = self.tracked_fixture({
+            "quality.py": (ROOT / "quality.py").read_bytes(),
+            "acceptance/source_complexity.js": (ROOT / "acceptance/source_complexity.js").read_bytes(),
+            **files,
+        })
+        (root / "scratch.py").write_text("import dispatch\n")
+        return subprocess.run(
+            [sys.executable, "quality.py"], cwd=root, capture_output=True, text=True, check=False,
+        )
+
+    def test_quality_rejects_forbidden_imports_and_an_unowned_source(self):
+        result = self.run_quality({
+            "acceptance/check_fixture.js": "require(/* helper */ './source_complexity');\n",
+            "acceptance/run.py": "",
+            "dispatch.py": "import ledger as work\nfrom acceptance import run\n",
+            "dispatch-worker.js": "",
+            "heartbeat.js": "const worker = `${require('./dispatch-worker')}`;\n",
+            "ledger.py": "",
+            "orphan.py": "",
+        })
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for diagnostic in (
+            "orphan.py: no domain. Assign this source to one domain in quality.py.",
+            "acceptance/check_fixture.js:1: Acceptance cannot import ./source_complexity "
+            "(acceptance/source_complexity.js, Quality).",
+            "dispatch.py:1: Dispatch cannot import ledger (ledger.py, Ledger).",
+            "dispatch.py:2: Dispatch cannot import acceptance.run (acceptance/run.py, Acceptance).",
+            "heartbeat.js:1: Monitoring cannot import ./dispatch-worker (dispatch-worker.js, Dispatch).",
+            "Use an allowed domain interface",
+        ):
+            self.assertIn(diagnostic, result.stdout)
+
+    def test_quality_accepts_allowed_imports_and_ignores_non_import_text(self):
+        result = self.run_quality({
+            "acceptance/run.py": "from lab import prepare\n",
+            "acceptance/lab.py": "def prepare(): pass\n",
+            "acceptance/fixtures/mock.js": "require('./data.json');\n",
+            "acceptance/fixtures/data.json": "{}\n",
+            "dispatch.py": "from permission_plan import decide\n",
+            "dispatch-worker.js": "",
+            "heartbeat.js": (
+                "const fs = require('node:fs');\n"
+                "// require('./dispatch-worker.js');\n"
+                "/* require('./dispatch-worker.js'); */\n"
+                'const example = "require(\'./dispatch-worker.js\')";\n'
+                "const pattern = /[require('./dispatch-worker')]/;\n"
+                "adapter.require('./dispatch-worker.js');\n"
+            ),
+            "permission_plan.py": "def decide(): pass\n",
+            "release.py": "def verify():\n    from acceptance.run import standard_jobs\n",
+        })
+
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
+    def test_real_checkout_respects_import_boundaries(self):
+        result = subprocess.run(
+            [sys.executable, "quality.py"], cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
+    def test_architecture_lists_the_enforced_domain_dependencies(self):
+        architecture = (ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+        ownership = architecture.split("## Code ownership\n", 1)[1].split("\n## ", 1)[0]
+        rows = [line.split("|")[1:-1] for line in ownership.splitlines() if line.startswith("|")]
+        self.assertEqual(
+            [(row[0].strip(), row[-1].strip()) for row in rows[2:]],
+            [(domain, ", ".join(allowed) or "None") for domain, (_, allowed) in DOMAINS.items()],
+        )

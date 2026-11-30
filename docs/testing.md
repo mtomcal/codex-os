@@ -8,7 +8,7 @@ python3 acceptance/run.py
 
 The harness creates disposable bots, exercises the public CLI, and checks that cleanup removes only the test run. The candidate evaluator tries a deliberately broken monitor and must catch both a missed regression and a duplicate alert. The memory and dispatch graders also run against synthetic examples. Every run checks that the worker graders reject missing or mismatched archive evidence even when the ledger says cleanup succeeded. For a live callback trial, use `--notification-evidence results/notification-evidence.json`. A failing stage exits nonzero.
 
-The unittest stage checks Git-tracked paths and text for temporary planning IDs and uppercase tracker keys. It also caps tracked Python, JavaScript, and shell files at 1,000 lines and Python and JavaScript functions at a cyclomatic complexity of 60.
+The unittest stage checks Git-tracked paths and text for temporary planning IDs and uppercase tracker keys. It also caps tracked Python, JavaScript, and shell files at 1,000 lines and Python and JavaScript functions at a cyclomatic complexity of 60. It runs `python3 quality.py` against the checkout and exercises the [domain import rules](architecture.md#code-ownership) in fixture repositories.
 
 Set `CODEXOS_PROPERTY_SEED` to an integer to replay the core properties with a different seed.
 Failures print the seed and command trace, and the mutation tests require every fault injected into a temporary copy to be detected.

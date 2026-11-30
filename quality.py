@@ -2,7 +2,8 @@
 import ast
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import stat
 import subprocess
@@ -30,6 +31,23 @@ SOURCE_SUFFIXES = {".py", ".js", ".sh"}
 PYTHON_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 PYTHON_DECISIONS = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.match_case)
 SKIP_CONTENTS = {"quality.py", "tests/test_quality.py"}
+
+
+# Exact paths take precedence over directory rules, which end in a slash.
+DOMAINS = {
+    "CLI": (("codexos.py",), ("Dispatch", "Fleet", "Ledger", "Monitoring", "Release", "Scheduling", "Storage")),
+    "Dispatch": (("dispatch.py", "dispatch-worker.js"), ("Permissions",)),
+    "Fleet": (("fleet.py", "provision-bot.js"), ("Dispatch", "Ledger", "Monitoring", "Scheduling", "Storage")),
+    "Ledger": (("ledger.py",), ("Permissions", "Storage")),
+    "Storage": (("storage.py", "receipt_store.py"), ()),
+    "Monitoring": (("monitor.py", "heartbeat.js"), ("Ledger",)),
+    "Scheduling": (("scheduled.py", "briefing_gate.py"), ("Ledger",)),
+    "Permissions": (("permission_plan.py",), ()),
+    "Release": (("release.py",), ("Acceptance", "Storage")),
+    "Acceptance": (("acceptance/",), ()),
+    "Tests": (("tests/",), ("Dispatch", "Fleet", "Ledger", "Monitoring", "Quality", "Scheduling", "Storage")),
+    "Quality": (("quality.py", "acceptance/source_complexity.js"), ()),
+}
 
 
 def _boundary_character(char: str) -> str:
@@ -158,8 +176,12 @@ def _complexity_results(root: Path):
 
 def check_cyclomatic_complexity(root: Path) -> list[str]:
     """Report tracked functions above the complexity ceiling and sources that fail to parse."""
+    return _complexity_diagnostics(_complexity_results(root))
+
+
+def _complexity_diagnostics(results) -> list[str]:
     diagnostics = []
-    for result in _complexity_results(root):
+    for result in results:
         file = result["file"]
         if "error" in result:
             diagnostics.append(f"{file}: cannot measure complexity: {result['error']}")
@@ -171,3 +193,116 @@ def check_cyclomatic_complexity(root: Path) -> list[str]:
                     f"{function['score']} (max {MAX_COMPLEXITY})"
                 )
     return diagnostics
+
+
+def _python_imports(file: str, path: Path, sources: set[str]):
+    parent = PurePosixPath(file).parent
+    absolute_bases = tuple(dict.fromkeys((parent, PurePosixPath("."))))
+
+    def resolve(stem):
+        return next((candidate for candidate in (
+            f"{stem}/__init__.py", f"{stem}.py",
+        ) if candidate in sources), None)
+
+    for node in ast.walk(ast.parse(path.read_bytes(), filename=file)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                for base in absolute_bases:
+                    target = resolve(base / alias.name.replace(".", "/"))
+                    if target:
+                        yield node.lineno, alias.name, target
+                        break
+        elif isinstance(node, ast.ImportFrom):
+            name = node.module or ""
+            if node.level > len(parent.parts):
+                continue
+            if node.level:
+                base = parent.parents[node.level - 2] if node.level > 1 else parent
+                bases = (base,)
+            else:
+                bases = absolute_bases
+            label = "." * node.level + name
+            for base in bases:
+                stem = base / name.replace(".", "/")
+                target = resolve(stem) if name else None
+                children = [
+                    (alias.name, resolve(stem / alias.name))
+                    for alias in node.names if alias.name != "*"
+                ]
+                if target or any(child for _, child in children):
+                    if target:
+                        yield node.lineno, label, target
+                    for child_name, child in children:
+                        if child:
+                            yield node.lineno, label + ("." if name else "") + child_name, child
+                    break
+
+
+def _javascript_imports(file: str, requires, sources: set[str]):
+    for line, module in requires:
+        if not module.startswith(("./", "../")):
+            continue
+        stem = posixpath.normpath(posixpath.join(posixpath.dirname(file), module))
+        candidates = (stem, stem + ".js", stem + "/index.js")
+        target = next((candidate for candidate in candidates
+                       if candidate in sources and candidate.endswith(".js")), None)
+        if target:
+            yield line, module, target
+
+
+def _import_boundary_diagnostics(root: Path, results) -> list[str]:
+    sources = dict(_tracked_sources(root))
+    requires = {result["file"]: result["requires"] for result in results if "requires" in result}
+    domains = {}
+    diagnostics = []
+    for file in sources:
+        exact = [domain for domain, (paths, _) in DOMAINS.items() if file in paths]
+        owners = exact or [domain for domain, (paths, _) in DOMAINS.items()
+                           if any(path.endswith("/") and file.startswith(path) for path in paths)]
+        if len(owners) != 1:
+            ownership = f"multiple domains ({', '.join(owners)})" if owners else "no domain"
+            diagnostics.append(f"{file}: {ownership}. Assign this source to one domain in quality.py.")
+        else:
+            domains[file] = owners[0]
+
+    tracked = set(sources)
+    for file, domain in domains.items():
+        path = sources[file]
+        if path.suffix == ".py":
+            try:
+                imports = sorted(set(_python_imports(file, path, tracked)))
+            except SyntaxError:
+                continue
+        elif path.suffix == ".js":
+            imports = sorted(set(_javascript_imports(file, requires.get(file, ()), tracked)))
+        else:
+            continue
+
+        allowed = DOMAINS[domain][1]
+        for line, module, target in imports:
+            target_domain = domains.get(target)
+            if target_domain and target_domain != domain and target_domain not in allowed:
+                diagnostics.append(
+                    f"{file}:{line}: {domain} cannot import {module} ({target}, {target_domain}). "
+                    "Use an allowed domain interface or update quality.py and docs/architecture.md "
+                    "if ownership or the dependency rule is wrong."
+                )
+    return diagnostics
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent
+    results = _complexity_results(root)
+    diagnostics = (
+        check_non_durable_ids(root)
+        + check_source_file_sizes(root)
+        + _complexity_diagnostics(results)
+        + _import_boundary_diagnostics(root, results)
+    )
+    for diagnostic in diagnostics:
+        print(diagnostic)
+    return int(bool(diagnostics))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
