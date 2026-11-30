@@ -236,6 +236,10 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
             raise ValueError(f"The identifier {identifier} already belongs to a different definition")
         if setup is not None:
             recorded = {field: record.get(field) for field in ("setup", "approved_sources", "capabilities")}
+            recorded_setup = recorded.get("setup")
+            if isinstance(recorded_setup, dict) and "delegated_heartbeat" in recorded_setup:
+                recorded["setup"] = {**recorded_setup,
+                    "delegated_heartbeat": scheduled.plan_config(recorded_setup["delegated_heartbeat"])}
             if "quiet_memory" in setup:
                 recorded["quiet_memory"] = (record.get("memory") or {}).get("quiet")
             if recorded != setup:
@@ -260,7 +264,7 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
         routines = list(proposed_cadence)
     manifest = {
         "version": 1, "model": "gpt-6.2-sol", "id": identifier, "name": name, "mission": mission,
-        "parent": parent, "lifecycle": "proposed", "primary_thread": None,
+        "parent": parent, "lifecycle": "proposed", "primary_thread": None, "dispatcher_thread": None,
         "completion_authorization": None,
         "memory": {"private": "SQLite ledger", "shared": "reviewed references only",
                    "quiet": DEFAULT_QUIET_MEMORY},
@@ -490,8 +494,15 @@ def provision(db, args, root, chief):
     onboarding = _onboarding(project, chief, bot, thread)
     _baseline_proofs(db, args, onboarding, project, bot.get("primary_thread"),
                      verified and bot["lifecycle"] == "active")
+    dispatcher = None
+    if onboarding and onboarding.get("dispatcher"):
+        database = bot_database(project)
+        if database.exists():
+            with storage.connect(database, lambda local: install_bot(local, bot)) as local:
+                dispatcher = scheduled.dispatcher_thread(local)
     return {"project": str(project), "name": bot["name"], "lifecycle": bot["lifecycle"],
-            "primary_thread": bot.get("primary_thread"), "candidate": thread, "verified": verified, "launch": launch,
+            "primary_thread": bot.get("primary_thread"), "dispatcher_thread": dispatcher,
+            "candidate": thread, "verified": verified, "launch": launch,
             "onboarding": onboarding}
 
 
@@ -539,17 +550,25 @@ def _mailbox(args, root, bot):
         return dict(connection.execute("SELECT * FROM assignments WHERE key=?", (args.key,)).fetchone())
 
 
-def deliveries(db, root, bot):
-    """Advance a private cursor through local assignments and replies in commit order."""
+def deliveries(db, root, bot, *, ack=None):
+    """Read local assignments and replies or acknowledge the selected keys."""
     mailbox = root / MAILBOX
     if not mailbox.is_file():
+        if ack is not None:
+            raise ValueError("No matching mailbox delivery")
         return []
     with storage.connect(mailbox, install_mailbox, version=MAILBOX_SCHEMA_VERSION):
-        # Attach read-only so the cursor and selected keys can be joined in one bounded query.
         db.execute("ATTACH DATABASE ? AS shared_mail", (mailbox.as_uri() + "?mode=ro",))
-        rows = [dict(row) for row in db.execute("""SELECT a.key,a.sender,a.recipient,a.objective,a.evidence
+        eligible = "(recipient=:bot OR (sender=:bot AND evidence IS NOT NULL))"
+        if ack is not None:
+            keys = sorted(set(ack))
+            rows = db.execute(f"""SELECT key FROM shared_mail.assignments WHERE {eligible}
+                AND key IN (SELECT value FROM json_each(:keys))""", {"bot": bot.name, "keys": json.dumps(keys)})
+            if sorted(row["key"] for row in rows) != keys:
+                raise ValueError("No matching mailbox delivery")
+            db.executemany("INSERT OR IGNORE INTO mailbox_seen(key) VALUES(?)", ((key,) for key in keys))
+            return {"acknowledged": keys}
+        return [dict(row) for row in db.execute(f"""SELECT a.key,a.sender,a.recipient,a.objective,
+            CASE WHEN recipient=:bot THEN NULL ELSE a.evidence END AS evidence
             FROM shared_mail.assignments a LEFT JOIN mailbox_seen s USING(key)
-            WHERE s.key IS NULL AND ((recipient=? AND evidence IS NULL) OR
-                  (sender=? AND evidence IS NOT NULL)) ORDER BY a.rowid LIMIT 5""", (bot.name, bot.name))]
-    db.executemany("INSERT INTO mailbox_seen(key) VALUES(?)", ((r["key"],) for r in rows))
-    return rows
+            WHERE s.key IS NULL AND {eligible} ORDER BY a.rowid LIMIT 5""", {"bot": bot.name})]

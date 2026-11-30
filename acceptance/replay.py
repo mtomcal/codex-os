@@ -126,6 +126,7 @@ def memory(r):
     out = r.cli("reflect")
     r.check("Reflection archives expired material and returns feedback once", [["temporary"],["noise-1"]],
             [[a["key"] for a in out["archived"]], [a["id"] for a in out["feedback_for_review"]]])
+    r.cli("reflect", "--ack", *(row["id"] for row in out["feedback_for_review"]))
     r.check("Repeated reflection is quiet", None, r.cli("reflect"))
     r.check("Expired material disappears from working memory", [], r.cli("memory", "list", "--key", "temporary"))
 
@@ -263,11 +264,13 @@ def mailbox(r):
     r.check("Retry leaves a single immutable assignment",1,len(r.cli("mailbox","list")))
     r.check("Unrelated project does not receive the assignment",[],r.cli("mailbox","list",bot="eval-monitor"))
     r.check("Assignee receives one heartbeat delivery",["inspect"],[a["key"] for a in r.cli("heartbeat")["mailbox"]])
+    r.cli("heartbeat", "--ack", "inspect")
     r.check("Unchanged mailbox is quiet",None,r.cli("heartbeat"))
     r.cli("mailbox","report","inspect","run-4",bot="eval-monitor",rejected="No matching assignment")
     r.cli("mailbox","report","inspect","run-4")
     r.cli("mailbox","report","inspect","run-4")
     r.check("Chief receives reported evidence once",["run-4"],[a["evidence"] for a in r.cli("heartbeat",bot=CHIEF)["mailbox"]])
+    r.cli("heartbeat", "--ack", "inspect", bot=CHIEF)
     r.check("Chief's next heartbeat is quiet",None,r.cli("heartbeat",bot=CHIEF))
 
 

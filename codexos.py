@@ -80,6 +80,7 @@ def recover(db, args, bot):
                         "during the current turn. Follow the same-turn private memory workflow in "
                         ".agents/skills/consolidate-memory/SKILL.md. For projects with the original reflection-only skill, "
                         "use ../../docs/ledger.md#save-private-memory-during-an-ordinary-turn.")
+    manifest["dispatcher_thread"] = scheduled.dispatcher_thread(db)
     if "preferences" in (manifest.get("setup") or {}):
         del manifest["setup"]["preferences"]
     return {"bot": manifest, "startup": startup, "working_memory": ledger.working_memory(db),
@@ -92,6 +93,8 @@ def read_only(args):
         return True
     if command == "briefing":
         return not args.pending and args.delivered is None
+    if command == "reflect" or (command == "memory" and args.action == "reflect"):
+        return args.primary
     if command == "memory":
         return args.action in {"preferences", "list", "index", "search"}
     if command == "evidence":
@@ -166,11 +169,15 @@ def main(argv=None, root=None):
         with storage.connect(database, install, write=True) as db:
             scheduled.record_observation(db, args, result)
         return result
-    if args.command == "heartbeat" and not args.operations:
+    if args.command == "heartbeat" and not args.operations and args.ack is None:
         manifest = fleet._record(bot)
         if (manifest.get("setup") or {}).get("delegated_heartbeat"):
             with storage.connect(database, install) as db:
-                return scheduled.wakeup(db, bot, manifest)
+                wakeup = scheduled.wakeup(db, bot, manifest)
+                messages = fleet.deliveries(db, root, bot)
+                if messages:
+                    return {**(wakeup or {}), "mailbox": messages}
+                return wakeup
     with storage.connect(database, install, write=not read_only(args)) as db:
         return run(db, args, root, bot, database)
 
@@ -195,6 +202,8 @@ def run(db, args, root, bot, database):
             return briefing_gate.stage(db, ledger.now())
         return briefing(db, args.period)
     if args.command == "heartbeat":
+        if args.ack is not None:
+            return fleet.deliveries(db, root, bot, ack=args.ack)
         findings = monitor.run(db, args, root, bot)
         reminders = ledger.due(db)
         messages = fleet.deliveries(db, root, bot)

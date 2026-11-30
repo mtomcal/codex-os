@@ -18,6 +18,7 @@ const reply = data => ({content: [{type: "text", text: JSON.stringify(data)}]});
 const hostId = "local";
 const projectId = "project";
 const chatId = "11111111-1111-4111-8111-111111111111";
+const dispatcherThreadId = "33333333-3333-4333-8333-333333333333";
 const sourceChatId = "22222222-2222-4222-8222-222222222222";
 
 const typedPrompt = text => ({type: "userMessage", content: [{type: "text", text}]});
@@ -76,11 +77,11 @@ function scenario(id, setupFile) {
             return reply({threadId: chatId, hostId});
         },
         async mcp__codex_app__read_thread({threadId, hostId: requestedHost, includeOutputs, turnLimit}) {
-            assert.equal(threadId, chatId);
+            assert.ok(threadId === chatId || (turnLimit && threadId === dispatcherThreadId));
             assert.equal(requestedHost, hostId);
             if (turnLimit && plan.routineHistoryUnavailable) throw Error("Routine history unavailable");
             return reply({
-                thread: {...chat, cwd: plan.chatDirectory, status: {type: plan.turnStatus === "inProgress" ? "active" : "idle"}},
+                thread: {...chat, id: threadId, cwd: plan.chatDirectory, status: {type: plan.turnStatus === "inProgress" ? "active" : "idle"}},
                 turns: turnLimit && plan.routineTurns ? plan.routineTurns : [{status: plan.turnStatus, nextItemCursor: plan.nextItemCursor, items: [
                     ...plan.trigger(plan.prompt).map(item => includeOutputs ? item : {...item, output: undefined}),
                     {type: "commandExecution", command: "/bin/zsh -lc 'python3 ../../codexos.py status'",
@@ -113,7 +114,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     ];
     const delegated = {
         ...choices, ...scope, routines: workloads,
-        delegated_heartbeat: {window: dispatchWindow, timezone: "America/Phoenix", catch_up_hours: 96, scope: "Read synthetic evidence."},
+        delegated_heartbeat: {window: dispatchWindow, timezone: "America/Phoenix", catch_up_hours: 96, scope: "Read synthetic evidence.", dispatcher_ticks: 1000},
     };
     saveSetup(delegated);
     const botId = expiry ? "delegated-expiry" : "delegated";
@@ -149,6 +150,9 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal((await dispatcher.run()).status, "schedule_verification_pending");
     Object.assign(saved, {status: "ACTIVE", id: "single-heartbeat", review: "native settings checked",
         target_chat: chatId, prompt: proposal.scheduledPrompt});
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "schedule_verification_pending");
+    saved.target_chat = dispatcherThreadId;
     saveDispatcher(proposal);
     assert.equal((await dispatcher.run()).status, "schedule_binding_pending");
 
@@ -251,7 +255,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
             Object.assign(detail.thread, {id: threadId, title: job?.title ?? other.title, cwd: projectDir, hostId});
             const [turn] = detail.turns;
             const [input] = turn.items;
-            Object.assign(input, nativeLaunch(job?.prompt ?? other.prompt, other?.source ?? chatId));
+            Object.assign(input, nativeLaunch(job?.prompt ?? other.prompt, other?.source ?? dispatcherThreadId));
             if (other?.truncated) input.output.truncated = true;
             return reply(recoveryDetail?.({threadId, cursor, itemCursor, detail}) ?? detail);
         },
@@ -265,6 +269,12 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
             archiveCalls.push(threadId);
             archivedWorkers.add(threadId);
             return reply({});
+        },
+        async mcp__codex_app__send_message_to_thread({threadId, hostId: host, prompt}) {
+            assert.equal(threadId, chatId);
+            assert.equal(host, hostId);
+            assert.match(prompt, /^CodexOS schedule alert/);
+            return reply({threadId, hostId: host});
         },
         async mcp__codex_app__wait_threads({targets, timeoutMs}) {
             assert.equal(timeoutMs, 0);
@@ -281,7 +291,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.throws(() => runCLI("schedule", "ready", "arrival", "premature", "--evidence", "fixture"), /approve and verify/i);
     const bind = (automation, revision = proposal.revision) =>
         runCLI("schedule", "bind", "--automation", automation, "--project", projectId,
-            "--chat", chatId, "--plan", revision, "--approval", saved.approval);
+            "--chat", chatId, "--dispatcher-thread", dispatcherThreadId, "--plan", revision, "--approval", saved.approval);
     bind(saved.id);
     bind(saved.id);
     assert.throws(() => bind("duplicate-heartbeat"), /different native schedule/);
@@ -598,7 +608,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(attemptOf(interrupted, 1).worker, null);
     assert.throws(() => runCLI("schedule", "bind-worker", interrupted.occurrence, weekly.worker, weekly.token), /claim changed/i);
     const interruptedChat = {id: interrupted.worker, title: interrupted.title, kind: "codex", projectId, cwd: projectDir, hostId};
-    conflictingChats = [{...interruptedChat, id: "33333333-3333-4333-8333-333333333333", prompt: interrupted.prompt}];
+    conflictingChats = [{...interruptedChat, id: "44444444-4444-4444-8444-444444444443", prompt: interrupted.prompt}];
     const longHistory = (duplicate, archivedDuplicate = false) => ({archived, cursor}) => {
         if (archived && !archivedDuplicate) return {threads: [], nextCursor: null};
         const page = Number(cursor ?? "1");
@@ -687,39 +697,21 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         thread: {...recoveryFixture.detail.thread, ...interruptedChat},
         projectId,
     });
-    historyHost.seedHistory(2999, {archived: true, project: nativeProject});
+    historyHost.seedHistory(3000, {archived: true, project: nativeProject, updatedAt: clock});
     let archivedRows = 0;
-    let remainingCursor;
-    const listHistory = args => historyHost.tools.mcp__codex_app__list_threads({hostId, limit: 50, ...args});
     const overflowDesktop = {
         ...desktop,
         async mcp__codex_app__list_threads(args) {
-            const reply = await listHistory(args);
-            if (args.archived) {
-                const page = JSON.parse(reply.content[0].text);
-                archivedRows += page.threads.length;
-                remainingCursor = page.nextCursor;
-            }
-            return reply;
+            const response = await historyHost.tools.mcp__codex_app__list_threads(args);
+            if (args.archived) archivedRows += JSON.parse(response.content[0].text).threads.length;
+            return response;
         },
     };
-    await desktopHeartbeat(overflowDesktop, projectDir, {automationId: saved.id});
-    const recoveredAtOverflow = attemptOf(interrupted, 1).worker;
-    assert.equal(archivedRows, 2500, "The current heartbeat exhausts its archive scan budget");
-    assert.ok(remainingCursor, "The 3,000-thread history still has unread rows");
-    let unreadRows = 0;
-    for (let cursor = remainingCursor; cursor !== null;) {
-        const {content: [{text}]} = await listHistory({archived: true, cursor});
-        const page = JSON.parse(text);
-        unreadRows += page.threads.length;
-        cursor = page.nextCursor;
-    }
-    assert.equal(unreadRows, 499);
-    assert.equal(recoveredAtOverflow, null, "Current recovery silently leaves the verified candidate unbound");
-    assert.equal(nativeLaunchCalls, creates, "The incomplete scan does not launch a duplicate worker");
-    assert.throws(() => assert.equal(recoveredAtOverflow, interrupted.worker), {code: "ERR_ASSERTION"},
-        "Staged Phase 3 recovery unexpectedly passed. Promote the assertion and retire the fault reproduction.");
-    console.log("STAGED Phase 3: bind the correct worker with 3,000 threads in native history");
+    const overflow = await desktopHeartbeat(overflowDesktop, projectDir, {automationId: saved.id});
+    assert.equal(archivedRows, 300, "An unknown worker scans only the bounded recent launch window");
+    assert.match(overflow.worker_recovery_errors[0].error, /exceeds the recovery limit/);
+    assert.equal(attemptOf(interrupted, 1).worker, null);
+    assert.equal(nativeLaunchCalls, creates, "The incomplete scan preserves the launch claim");
     recoveryHistory = ({archived, cursor}) => archived
         ? {threads: [{...competitor, projectId: null}], nextCursor: null}
         : longHistory(false)({archived, cursor});
@@ -765,7 +757,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(await pulse(), null);
     bind(saved.id, planRevision);
     assert.throws(() => runCLI("schedule", "complete-tick", "--automation", saved.id, "--project", projectId,
-        "--chat", chatId, "--plan", planRevision, "--generation", oldBinding.generation), /binding changed/);
+        "--chat", chatId, "--dispatcher-thread", dispatcherThreadId, "--plan", planRevision, "--generation", oldBinding.generation), /binding changed/);
     assert.equal(ready("pending-across-approval").id, carried);
     assert.equal(ready("source-1").id, event);
     assert.equal(ready("interrupted-launch").id, interrupted.occurrence);
@@ -807,6 +799,177 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(lastPage.next_after, null);
     assert.deepEqual(ack(lastPage.revision), {acknowledged: lastPage.revision});
     assert.equal(snapshot().pending.length, 0);
+}
+
+async function checkPhase3({choices, scope, setupFile, saveSetup}) {
+    const window = {days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], start: "00:00", end: "24:00"};
+    saveSetup({...choices, ...scope, routines: [{id: "reflect", mode: "event"}],
+        delegated_heartbeat: {window, timezone: "UTC", scope: "Review fixture memory.", dispatcher_ticks: 12}});
+    const trial = scenario("phase-three", setupFile);
+    const {project, chat} = trial;
+    const workdir = project.path;
+    trial.saveManifest({...trial.manifest(), primary_thread: chatId, lifecycle: "active"});
+
+    let clock = 1700000000;
+    const entry = "import runpy,sys,scheduled; clock=float(sys.argv.pop(1)); scheduled.stamp=lambda: clock; " +
+        "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')";
+    const run = (...args) => {
+        const output = execFileSync(python, ["-c", entry, String(clock), join(fleet, "codexos.py"), ...args],
+            {cwd: workdir, env: {...process.env, PYTHONPATH: fleet}, encoding: "utf8", stdio: "pipe"});
+        return output.trim() ? JSON.parse(output) : null;
+    };
+    const fake = fakeHost({projects: [project], primaryThreadId: chatId, execCommand: async ({cmd}) => {
+        try {
+            const output = execFileSync("/bin/sh", ["-c", 'exec "$1" -c "$2" "$3" ' + cmd.slice("python3 ".length),
+                "phase-three", python, entry, String(clock)], {cwd: workdir, encoding: "utf8",
+                env: {...process.env, PYTHONPATH: fleet}, stdio: "pipe"});
+            return {exit_code: 0, output};
+        } catch (error) {
+            return {exit_code: error.status, output: error.stderr};
+        }
+    }});
+    const result = async (name, args) => {
+        const reply = await fake.tools["mcp__codex_app__" + name](args);
+        assert.ok(!reply.isError, reply.content[0]?.text);
+        return JSON.parse(reply.content[0].text);
+    };
+    const primary = {threadId: chatId, hostId};
+    const detail = structuredClone(recoveryFixture.detail);
+    const initial = detail.turns[0];
+    Object.assign(initial, {id: "initial-turn", status: "completed",
+        items: [{id: "initial-message", ...typedPrompt("Use plain text in reports.")}]});
+    delete initial.nextItemCursor;
+    fake.seedThread({thread: {...detail.thread, ...chat, status: {type: "idle"}}, turns: [initial], projectId});
+    fake.seedThread({thread: {...detail.thread, ...chat, id: dispatcherThreadId, title: "CodexOS Dispatcher",
+        status: {type: "idle"}}, projectId});
+    fake.setDelegationSource(dispatcherThreadId);
+    const {id: automationId} = await result("automation_update",
+        {mode: "create", targetThreadId: dispatcherThreadId, status: "ACTIVE", prompt: "Fixture wakeup"});
+    const {revision} = cli("provision-bot", "phase-three").onboarding.dispatcher;
+    const binding = ["--automation", automationId, "--project", projectId, "--chat", chatId,
+        "--dispatcher-thread", dispatcherThreadId, "--plan", revision];
+    assert.throws(() => run("schedule", "bind", ...binding.map(arg => arg === dispatcherThreadId ? chatId : arg),
+        "--approval", "Test approval"), /separate from the primary chat/);
+    run("schedule", "bind", ...binding, "--approval", "Test approval");
+    let scans = 0;
+    const waited = [];
+    let loseRetarget = true;
+    const desktop = {...fake.tools,
+        async mcp__codex_app__automation_update(args) {
+            const response = await fake.tools.mcp__codex_app__automation_update(args);
+            if (args.mode === "update" && loseRetarget) {
+                loseRetarget = false;
+                throw Error("Fixture lost the native retarget reply");
+            }
+            return response;
+        },
+        async mcp__codex_app__list_threads(args) {
+            scans++;
+            return fake.tools.mcp__codex_app__list_threads(args);
+        },
+        async mcp__codex_app__wait_threads(args) {
+            waited.push(...args.targets.map(row => row.threadId));
+            return fake.tools.mcp__codex_app__wait_threads(args);
+        },
+    };
+    const pulse = () => desktopHeartbeat(desktop, workdir, {automationId});
+    const primaryHistory = () => result("read_thread", {...primary, turnLimit: 20});
+    assert.deepEqual(await pulse(), {first_tick: true});
+    const proof = run("schedule", "status");
+    assert.deepEqual(run("schedule", "confirm-tick", "--generation", proof.generation, "--turn", "verified-tick",
+        "--started", String(clock), "--completed", String(clock)), {verified: true});
+    for (let i = 1; i < 10; i++) {
+        clock += 900;
+        assert.equal(await pulse(), null);
+    }
+    assert.equal((await primaryHistory()).turns.length, 1, "Ten quiet ticks leave primary history unchanged");
+
+    const {id} = run("schedule", "ready", "reflect", "fixture-event", "--evidence", "Fixture event");
+    clock += 900;
+    assert.equal(await pulse(), null);
+    const [{worker}] = run("schedule", "attempts", id);
+    assert.ok(worker);
+    const launch = await result("read_thread", {threadId: worker, hostId, includeOutputs: true});
+    const [, token] = launch.turns[0].items[0].output.text.match(/schedule start [a-f0-9]{32} ([a-f0-9]{32})/);
+    run("schedule", "start", id, token);
+    fake.finishThread(worker, "failed");
+    execFileSync(python, ["-c", [
+        "import json, sqlite3, sys",
+        "with sqlite3.connect(sys.argv[1]) as db:",
+        "    row = db.execute('SELECT * FROM schedule_active_workers').fetchone()",
+        "    assert list(row) == json.loads(sys.argv[2]), row",
+        "    db.executescript('DROP TRIGGER schedule_record_worker_insert; DROP TRIGGER schedule_record_worker_update;'",
+        "                     'DROP TABLE schedule_active_workers; PRAGMA user_version=2;')",
+    ].join("\n"), join(workdir, "state/agent.sqlite3"), JSON.stringify([worker, id, 1, "reflect", clock, "active"])]);
+    fake.seedHistory(3100, {archived: true, project});
+    clock += 900;
+    const cap = await pulse();
+    assert.deepEqual(cap.occurrences_to_review, [id]);
+    assert.match(cap.dispatcher_errors[0].error, /lost the native retarget reply/);
+    assert.deepEqual(waited, [worker]);
+    assert.equal(scans, 0, "A recorded worker requires no native history scan");
+    assert.equal(run("schedule", "attempts", id)[0].terminal, "failed");
+    const {targetThreadId} = await result("automation_update", {mode: "view", id: automationId});
+    assert.notEqual(targetThreadId, dispatcherThreadId);
+    assert.notEqual(targetThreadId, chatId);
+    assert.equal(run("schedule", "status").dispatcher_thread, dispatcherThreadId);
+    clock += 900;
+    assert.equal(await pulse(), null);
+    assert.equal(run("schedule", "status").dispatcher_thread, targetThreadId);
+    assert.ok((await result("list_archived_threads", {hostId})).threads.some(row => row.id === dispatcherThreadId));
+    assert.equal((await primaryHistory()).turns.length, 2, "An actionable alert adds one primary turn");
+    fake.finishThread(chatId);
+    clock += 900;
+    assert.equal(await pulse(), null);
+    assert.equal((await primaryHistory()).turns.length, 2, "An acknowledged alert stays quiet on retry");
+
+    const reflect = () => desktopHeartbeat(desktop, workdir, {reflectPrimary: true});
+    const first = await reflect();
+    assert.deepEqual(first.turns.map(turn => turn.messages.map(message => message.text)),
+        [["Use plain text in reports."], []]);
+    const save = (value, message) => run("memory", "add", "report-style", value,
+        "--quiet", "--category", "preference", "--source", "operator", "--evidence", "primary item " + message);
+    const advance = batch => run("memory", "reflect", "--advance-primary", batch.primary_thread,
+        batch.cursor ?? "-", batch.through);
+    const original = save(first.turns[0].messages[0].text, "initial-message");
+    advance(first);
+    assert.equal(await reflect(), null);
+
+    const correction = "Correction. Use Markdown in reports.";
+    await result("send_message_to_thread", {...primary, prompt: correction});
+    const correctionTurn = fake.finishThread(chatId);
+    fake.compactPrimary(4);
+    const wrongThread = {...desktop, async mcp__codex_app__read_thread(args) {
+        const data = await result("read_thread", args);
+        data.thread.id = dispatcherThreadId;
+        return reply(data);
+    }};
+    await assert.rejects(() => desktopHeartbeat(wrongThread, workdir, {reflectPrimary: true}),
+        /Invalid primary reflection history/);
+    const batch = await reflect();
+    assert.equal(batch.cursor, first.through);
+    assert.equal(batch.through, correctionTurn);
+    assert.deepEqual(batch.turns.flatMap(turn => turn.messages).map(message => message.text), [correction]);
+    assert.deepEqual(await reflect(), batch, "Stopping before memory writes leaves the primary cursor unchanged");
+    const evidence = "primary item " + batch.turns[0].messages[0].id;
+    const replace = () => run("memory", "add", "report-style", correction, "--quiet", "--replace", String(original.rev),
+        "--category", "preference", "--source", "operator", "--evidence", evidence);
+    const stored = replace();
+    assert.equal((await reflect()).cursor, first.through, "A committed memory does not advance the cursor by itself");
+    assert.deepEqual(replace(), stored, "Replaying the same correction keeps its original revision");
+    assert.deepEqual(advance(batch), {cursor: correctionTurn});
+    assert.deepEqual(advance(batch), {cursor: correctionTurn});
+    assert.throws(() => advance(first), /Primary reflection cursor changed/);
+    assert.equal(run("memory", "preferences").find(row => row.key === "report-style").content, correction);
+    assert.equal(await reflect(), null);
+    for (let i = 0; i < 510; i++) {
+        await result("send_message_to_thread", {...primary, prompt: "Fixture message " + i});
+        fake.finishThread(chatId);
+    }
+    const backlog = await reflect();
+    assert.equal(backlog.cursor, correctionTurn);
+    assert.deepEqual(backlog.turns.map(turn => turn.messages[0].text),
+        Array.from({length: 10}, (_, i) => "Fixture message " + i));
 }
 
 async function check() {
@@ -1154,6 +1317,7 @@ async function check() {
 
     await checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, manualTurn});
     await checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, manualTurn}, true);
+    await checkPhase3({choices, scope, setupFile, saveSetup});
 
     const lost = scenario("lost-acknowledgement");
     lost.plan.loseLaunchReply = true;
