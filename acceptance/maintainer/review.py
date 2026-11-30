@@ -89,6 +89,9 @@ def compare(suite, timestamp, candidate):
         for directory in ("templates", "tests"):
             shutil.copytree(FLEET / directory, root / directory,
                             ignore=shutil.ignore_patterns("__pycache__"))
+        checker = Path("acceptance/source_complexity.js")
+        (root / checker.parent).mkdir()
+        shutil.copy(FLEET / checker, root / checker)
         (root / "monitor.py").write_bytes(candidate)
         try:
             results = replay(root, suite, timestamp)

@@ -156,4 +156,4 @@ Retry guided creation with the same ID, name, mission, and confirmed setup file.
 
 ## Select the persistent model
 
-Use GPT-6.2 Sol (`gpt-6.2-sol`) for persistent bots, including the proposed Fleet Maintainer. The project default is in `.codex/config.toml`. Select Sol explicitly when registering a primary chat or a routine with a model picker. For a heartbeat, verify the target chat’s model in Codex. Project configuration alone cannot confirm the effective selection of an existing chat.
+Use `gpt-6.2-sol` for persistent bots, including the proposed Fleet Maintainer. The project default is in `.codex/config.toml`. Select Sol explicitly when registering a primary chat or a routine with a model picker. For a heartbeat, verify the target chat’s model in Codex. Project configuration alone cannot confirm the effective selection of an existing chat.

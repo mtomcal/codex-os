@@ -1,0 +1,723 @@
+const assert = require("node:assert/strict");
+const {execFile, execFileSync} = require("node:child_process");
+const {promisify} = require("node:util");
+const {readFileSync, writeFileSync} = require("node:fs");
+const {join} = require("node:path");
+const {fakeHost} = require("./fake_host.js");
+const {historyCases, turnCases, itemCases} = require("./fixtures/worker-recovery-cases.js");
+const recoveryFixture = require("./fixtures/desktop-worker-history.json");
+const {fleet, python, chief, cli, reply, hostId, projectId, chatId, dispatcherThreadId, sourceChatId,
+    nativeLaunch, scenario, desktopHeartbeat} = require("./provisioning_scenario.js");
+
+async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, manualTurn}, expiry = false) {
+    const dispatchWindow = {days: ["mon", "fri"], start: "16:30", end: "18:00"};
+    const friday = (start, end) => ({days: ["fri"], start, end});
+    const workloads = [
+        {id: "weekly-review", mode: "scheduled", timing: {window: friday("17:00", "18:00"), every_minutes: 60}},
+        {id: "arrival", mode: "event"},
+        {id: "late-friday", mode: "scheduled", timing: {window: friday("17:55", "18:00"), every_minutes: 60}},
+    ];
+    const delegated = {
+        ...choices, ...scope, routines: workloads,
+        delegated_heartbeat: {window: dispatchWindow, timezone: "UTC", catch_up_hours: 96, scope: "Read synthetic evidence.", dispatcher_ticks: 1000},
+    };
+    saveSetup(delegated);
+    const botId = expiry ? "delegated-expiry" : "delegated";
+    const dispatcher = scenario(botId, setupFile);
+    const projectDir = dispatcher.project.path;
+    for (const name of ["arrival", "late-friday"])
+        writeFileSync(join(projectDir, "routines", name + ".md"), "Exercise a disposable workload.\n");
+    assert.deepEqual(dispatcher.manifest().setup.routines, workloads.map(row => ({...row, skills: []})));
+    assert.equal(dispatcher.manifest().setup.delegated_heartbeat.minutes, 15);
+    assert.equal((await dispatcher.run()).status, "waiting_for_startup");
+    dispatcher.plan.turnStatus = "completed";
+    dispatcher.plan.routineTurns = [];
+    const reviews = {};
+    const saveDispatcher = step => writeFileSync(join(chief, step.evidenceFile), JSON.stringify({
+        project: projectDir, main_chat: chatId, reviews,
+    }));
+    for (const routine of workloads) {
+        const step = await dispatcher.run();
+        assert.equal(step.status, "manual_baseline_pending");
+        assert.equal(step.routineId, routine.id);
+        const turn = "baseline-" + routine.id;
+        reviews[routine.id] = {revision: step.revision, manual_turn: turn, manual_review: "reviewed baseline"};
+        dispatcher.plan.routineTurns.push(manualTurn(step, turn));
+        saveDispatcher(step);
+    }
+    const proposal = await dispatcher.run();
+    assert.equal(proposal.status, "schedule_approval_pending");
+    assert.equal(proposal.schedule.minutes, 15);
+    assert.match(proposal.scheduledPrompt, /\(tools, workdir, \{automationId\}\)/);
+    const saved = {...proposal.schedule, approval: "operator authorization for schedule"};
+    reviews.dispatcher = {revision: proposal.revision, schedule: saved};
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "schedule_verification_pending");
+    Object.assign(saved, {status: "ACTIVE", id: "single-heartbeat", review: "native settings checked",
+        target_chat: chatId, prompt: proposal.scheduledPrompt});
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "schedule_verification_pending");
+    saved.target_chat = dispatcherThreadId;
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "schedule_binding_pending");
+
+    const pythonEntry = [
+        "import runpy, sys, os, scheduled",
+        "scheduled.stamp=lambda: float(os.environ['CODEXOS_TEST_CLOCK'])",
+        "sys.argv.pop(0)",
+        "runpy.run_path(sys.argv[0], run_name='__main__')",
+    ].join("\n");
+    let clock = Date.parse("2026-11-27T16:45:00Z") / 1000;
+    const advance = value => { clock = Date.parse(value) / 1000; };
+    const pythonArgs = ["-c", pythonEntry, join(fleet, "codexos.py")];
+    const options = () => ({cwd: projectDir, encoding: "utf8", env: {...process.env,
+        PYTHONPATH: fleet, CODEXOS_TEST_CLOCK: String(clock)}});
+    const runCLI = (...args) => {
+        const output = execFileSync(python, [...pythonArgs, ...args], {...options(), stdio: "pipe"});
+        return output.trim() ? JSON.parse(output) : null;
+    };
+    const snapshot = (...args) => runCLI("state", "snapshot", "--chat", chatId, ...args);
+    const continueSnapshot = (page, after = page.next_after) =>
+        snapshot("--after", String(after), "--revision", String(page.revision));
+    function observeAll() {
+        let page = snapshot();
+        while (page.next_after !== null) page = continueSnapshot(page);
+        return page;
+    }
+    const ack = rev => runCLI("state", "ack", "--chat", chatId, "--revision", String(rev));
+    const launches = [];
+    const ends = new Map();
+    const archivedWorkers = new Set();
+    const archiveCalls = [];
+    let archiveVisible = true;
+    let launchMode = "ready";
+    let failedCommand;
+    let replayTick;
+    let requestTime;
+    let requestResult;
+    let hiddenWorker;
+    let conflictingChats = [];
+    let recoveryHistory;
+    let recoveryDetail;
+    let denyLaunch = false;
+    let nativeLaunchCalls = 0;
+    let nativeProject = dispatcher.project;
+    const desktop = {
+        async exec_command({cmd, workdir}) {
+            assert.equal(workdir, projectDir);
+            const args = cmd.split(" ").slice(2).map(arg => {
+                if (arg === "'project'") return projectId;
+                return arg.replace(/^--client='([^']*)'$/, "--client=$1");
+            });
+            if (args.slice(0, 2).join(" ") === failedCommand) {
+                failedCommand = undefined;
+                return {exit_code: 1, output: "Fixture transient CLI failure"};
+            }
+            const requesting = args.slice(0, 2).join(" ") === "schedule request-worker";
+            if (requesting && requestTime) {
+                advance(requestTime);
+                requestTime = undefined;
+            }
+            const result = await promisify(execFile)(python, [...pythonArgs, ...args], options());
+            if (requesting) requestResult = JSON.parse(result.stdout);
+            const output = replayTick && args[0] === "schedule" && args[1] === "tick"
+                ? JSON.stringify(replayTick(JSON.parse(result.stdout)))
+                : result.stdout;
+            return {exit_code: 0, output};
+        },
+        async mcp__codex_app__list_projects() { return reply({projects: [nativeProject]}); },
+        async mcp__codex_app__create_thread({target, title, prompt}) {
+            assert.deepEqual(target, {type: "project", projectId, environment: {type: "local"}});
+            nativeLaunchCalls++;
+            if (denyLaunch) return {isError: true, content: []};
+            const [, occurrence, token] = prompt.match(/schedule start ([a-f0-9]{32}) ([a-f0-9]{32})/);
+            assert.match(title, new RegExp(occurrence));
+            const worker = "22222222-2222-4222-8222-" + String(launches.length + 1).padStart(12, "0");
+            assert.notEqual(worker, chatId);
+            const client = "client:" + launches.length;
+            launches.push({worker, occurrence, token, title, prompt, client});
+            if (launchMode === "queued") {
+                hiddenWorker = worker;
+                return reply({clientThreadId: client});
+            }
+            const ready = reply({threadId: worker, hostId});
+            if (launchMode === "ambiguous") ready.content.push(...reply({threadId: sourceChatId, hostId}).content);
+            return ready;
+        },
+        async mcp__codex_app__list_threads({mode, hostId: host, archived, cursor}) {
+            assert.equal(mode, "history");
+            assert.equal(host, hostId);
+            if (recoveryHistory) return reply(recoveryHistory({archived, cursor}));
+            if (archived) return reply({threads: [], nextCursor: null});
+            if (!cursor) return reply({threads: [], nextCursor: "next"});
+            return reply({threads: [...launches.filter(job => job.worker !== hiddenWorker).map(job => ({
+                id: job.worker, title: job.title, kind: "codex", projectId, cwd: projectDir, hostId,
+            })), ...conflictingChats], nextCursor: null});
+        },
+        async mcp__codex_app__read_thread({threadId, hostId: host, includeOutputs, cursor, itemCursor}) {
+            assert.equal(host, hostId);
+            assert.equal(includeOutputs, true);
+            const job = launches.find(job => job.worker === threadId);
+            const other = conflictingChats.find(chat => chat.id === threadId);
+            assert.ok(job || other);
+            const detail = structuredClone(recoveryFixture.detail);
+            Object.assign(detail.thread, {id: threadId, title: job?.title ?? other.title, cwd: projectDir, hostId});
+            const [turn] = detail.turns;
+            const [input] = turn.items;
+            Object.assign(input, nativeLaunch(job?.prompt ?? other.prompt, other?.source ?? dispatcherThreadId));
+            if (other?.truncated) input.output.truncated = true;
+            return reply(recoveryDetail?.({threadId, cursor, itemCursor, detail}) ?? detail);
+        },
+        async mcp__codex_app__list_archived_threads({hostId: host}) {
+            assert.equal(host, hostId);
+            return reply({threads: archiveVisible ? [...archivedWorkers].map(id => ({id, hostId})) : []});
+        },
+        async mcp__codex_app__set_thread_archived({threadId, hostId: host, archived}) {
+            assert.equal(host, hostId);
+            assert.ok(archived && ends.has(threadId));
+            archiveCalls.push(threadId);
+            archivedWorkers.add(threadId);
+            return reply({});
+        },
+        async mcp__codex_app__send_message_to_thread({threadId, hostId: host, prompt}) {
+            assert.equal(threadId, chatId);
+            assert.equal(host, hostId);
+            assert.match(prompt, /^CodexOS schedule alert/);
+            return reply({threadId, hostId: host});
+        },
+        async mcp__codex_app__wait_threads({targets, timeoutMs}) {
+            assert.equal(timeoutMs, 0);
+            assert.ok(targets.length <= 8);
+            return reply({polls: targets.map(({threadId}) => ends.has(threadId) ? {
+                thread: {id: threadId, hostId, status: {type: "idle"}},
+                latestTurn: {id: "fixture-terminal", status: ends.get(threadId), completedAt: clock},
+            } : {thread: {id: threadId, hostId, status: {type: "active"}}})});
+        },
+    };
+    const pulse = () => desktopHeartbeat(desktop, projectDir, {automationId: saved.id});
+    assert.equal(await pulse(), null);
+    assert.equal(launches.length, 0);
+    assert.throws(() => runCLI("schedule", "ready", "arrival", "premature", "--evidence", "fixture"), /approve and verify/i);
+    const bind = (automation, revision = proposal.revision) =>
+        runCLI("schedule", "bind", "--automation", automation, "--project", projectId,
+            "--chat", chatId, "--dispatcher-thread", dispatcherThreadId, "--plan", revision, "--approval", saved.approval);
+    bind(saved.id);
+    bind(saved.id);
+    assert.throws(() => bind("duplicate-heartbeat"), /different native schedule/);
+    if (!expiry) {
+        replayTick = result => ({...result, generation: "invalid generation"});
+        await assert.rejects(pulse, /Invalid schedule tick binding/);
+        replayTick = result => ({...result, alerts: [{id: "a".repeat(32), attempt: "1"}]});
+        await assert.rejects(pulse, /Invalid scheduled attempt/);
+        replayTick = result => ({...result, recover: [{id: "a".repeat(32), attempt: 1, token: "invalid token"}]});
+        await assert.rejects(pulse, /Invalid scheduled attempt/);
+        replayTick = undefined;
+        assert.equal(launches.length, 0);
+    }
+    if (expiry) {
+        const attempts = id => runCLI("schedule", "attempts", id);
+        const occurrence = id => snapshot().occurrences.find(row => row.id === id);
+        const start = job => runCLI("schedule", "start", job.occurrence, job.token);
+        const {id: event} = runCLI("schedule", "ready", "arrival", "old-event", "--evidence", "approved fixture");
+        advance("2026-11-27T17:00:00Z");
+        failedCommand = "schedule request-worker";
+        await assert.rejects(pulse, /Fixture transient CLI failure/);
+        const oldCalendar = snapshot().occurrences.find(row => row.routine === "weekly-review");
+        assert.equal(oldCalendar.state, "launching");
+        assert.equal(occurrence(event).state, "launching");
+        assert.equal(attempts(oldCalendar.id)[0].launch_requested, null);
+        assert.equal(launches.length, 0);
+
+        advance("2026-12-04T17:00:00Z");
+        await pulse();
+        assert.equal(occurrence(oldCalendar.id).state, "expired");
+        assert.equal(attempts(oldCalendar.id)[0].launch_requested, null);
+        assert.equal(launches.length, 2);
+        assert.equal(launches[0].occurrence, event);
+        assert.equal(start(launches[0]).evidence, "approved fixture");
+        const fresh = occurrence(launches[1].occurrence);
+        assert.equal(fresh.routine, oldCalendar.routine);
+        assert.equal(fresh.due - oldCalendar.due, 7 * 86400);
+
+        // Advance after tick returns its claim and before the adapter requests a native launch.
+        advance("2026-12-04T17:55:00Z");
+        requestTime = "2026-12-08T17:55:01Z";
+        await pulse();
+        assert.deepEqual(requestResult, {launch: false});
+        assert.equal(launches.length, 2);
+        const stale = snapshot().occurrences.find(row => row.routine === "late-friday");
+        assert.equal(clock - stale.due, 96 * 3600 + 1);
+        assert.equal(stale.state, "expired");
+        assert.equal(attempts(stale.id)[0].launch_requested, null);
+
+        advance("2026-12-11T17:55:00Z");
+        requestTime = "2026-12-15T17:55:00Z";
+        failedCommand = "schedule bind-worker";
+        await assert.rejects(pulse, /Fixture transient CLI failure/);
+        assert.deepEqual(requestResult, {launch: true});
+        assert.equal(launches.length, 3);
+        const exact = launches.at(-1);
+        assert.equal(clock - occurrence(exact.occurrence).due, 96 * 3600);
+        assert.equal(attempts(exact.occurrence)[0].launch_requested, clock);
+        assert.equal(attempts(exact.occurrence)[0].worker, null);
+        advance("2026-12-18T17:55:00Z");
+        await Promise.all([pulse(), pulse()]);
+        assert.equal(launches.length, 3);
+        assert.equal(attempts(exact.occurrence)[0].worker, exact.worker);
+        assert.deepEqual(runCLI("schedule", "request-worker", exact.occurrence, exact.token), {launch: false});
+        assert.equal(start(exact).start, true);
+        runCLI("schedule", "finish", exact.occurrence, exact.token, "--decision", "done",
+            "--evidence", "recovered fixture receipt");
+        advance("2026-12-18T17:56:00Z");
+        const {work: [unrequested]} = runCLI("schedule", "tick", "--automation", saved.id,
+            "--project", projectId, "--chat", chatId);
+        assert.equal(unrequested.routine, "late-friday");
+        advance("2026-12-22T17:55:01Z");
+        assert.deepEqual(runCLI("schedule", "start", unrequested.id, unrequested.token), {start: false});
+        assert.equal(occurrence(unrequested.id).state, "expired");
+        assert.equal(attempts(unrequested.id)[0].launch_requested, null);
+        return;
+    }
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    await assert.rejects(() => desktopHeartbeat(desktop, projectDir, {automationId: "duplicate-heartbeat"}), /approved native schedule/);
+    nativeProject = {...nativeProject, projectId: "wrong"};
+    await assert.rejects(pulse, /approved native registration/);
+    nativeProject = dispatcher.project;
+    const priorWorker = "44444444-4444-4444-8444-444444444444";
+    runCLI("schedule", "ready", "arrival", "first-run-fixture", "--evidence", "fixture source");
+    const {work: [prior]} = runCLI("schedule", "tick", "--automation", saved.id,
+        "--project", projectId, "--chat", chatId);
+    runCLI("schedule", "bind-worker", prior.id, priorWorker, prior.token);
+    runCLI("schedule", "start", prior.id, prior.token);
+    runCLI("schedule", "finish", prior.id, prior.token, "--decision", "done", "--evidence", "fixture receipt");
+    ends.set(priorWorker, "completed");
+    const failedTickAt = clock;
+    failedCommand = "schedule terminal";
+    await assert.rejects(pulse, /Fixture transient CLI failure/);
+    assert.equal(runCLI("schedule", "status").first_usable_tick, null);
+    assert.equal(runCLI("schedule", "attempts", prior.id)[0].terminal, null);
+    advance("2026-11-27T16:50:00Z");
+    assert.deepEqual(await pulse(), {first_tick: true});
+    assert.equal(runCLI("schedule", "attempts", prior.id)[0].terminal, "completed");
+    const marker = proposal.scheduledPrompt.match(/CodexOS heartbeat verified: [^\n]+/)[0];
+    Object.assign(saved, {first_turn: "dispatcher-first-run", first_review: "reviewed ledger tick"});
+    saveDispatcher(proposal);
+    const nativeTick = {
+        id: saved.first_turn, status: "completed", startedAt: clock - 1, completedAt: clock + 1,
+        items: [{
+            type: "functionCallOutput", namespace: "codex_app", name: "automation_update",
+            output: {truncated: false, text: ["<heartbeat>", "  <automation_id>wrong</automation_id>",
+                "  <current_time_iso>2026-11-27T16:45:00Z</current_time_iso>", "  <instructions>",
+                proposal.scheduledPrompt, "  </instructions>", "</heartbeat>", ""].join("\n")},
+        }, {type: "agentMessage", phase: "final_answer", text: marker}],
+    };
+    dispatcher.plan.routineTurns.push(nativeTick);
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    nativeTick.items[0].output.text = nativeTick.items[0].output.text.replace(">wrong<", ">" + saved.id + "<");
+    nativeTick.startedAt = failedTickAt - 1;
+    nativeTick.completedAt = failedTickAt + 1;
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    nativeTick.startedAt = clock - 1;
+    nativeTick.completedAt = clock + 1;
+    nativeTick.status = "interrupted";
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+
+    advance("2026-11-27T16:52:00Z");
+    const laterTick = {...nativeTick, id: "dispatcher-later-run", status: "completed",
+        startedAt: clock - 1, completedAt: clock + 1};
+    Object.assign(saved, {first_turn: laterTick.id});
+    saveDispatcher(proposal);
+    dispatcher.plan.routineTurns.push(laterTick);
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    assert.deepEqual(await pulse(), {first_tick: true});
+    advance("2026-11-27T16:54:00Z");
+    assert.deepEqual(await pulse(), {first_tick: true});
+    bind(saved.id);
+    assert.equal((await dispatcher.run()).status, "ready");
+    assert.equal((await dispatcher.run()).status, "ready");
+    assert.equal(await pulse(), null);
+    assert.equal(dispatcher.plan.launchCount, 1);
+
+    // Each provision call starts a fresh CLI process against the same persisted fleet.
+    assert.equal(runCLI("schedule", "status").verified_turn, laterTick.id);
+    dispatcher.plan.routineTurns = dispatcher.plan.routineTurns.filter(turn => turn.id !== laterTick.id);
+    assert.equal((await dispatcher.run()).status, "ready");
+    dispatcher.plan.routineTurns = [];
+    dispatcher.plan.routineHistoryUnavailable = true;
+    assert.equal((await dispatcher.run()).status, "ready");
+    dispatcher.plan.routineHistoryUnavailable = false;
+    saved.first_turn = "unverified-turn";
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    saved.first_turn = laterTick.id;
+    saved.first_review = "";
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "first_run_pending");
+    saved.first_review = "reviewed ledger tick";
+    saveDispatcher(proposal);
+    assert.equal((await dispatcher.run()).status, "ready");
+
+    const old = snapshot();
+    ack(old.revision);
+    advance("2026-11-27T16:55:00Z");
+    const ready = name => runCLI("schedule", "ready", "arrival", name, "--evidence", "fixture source");
+    const {id: event} = ready("source-1");
+    assert.equal(ready("source-1").id, event);
+    advance("2026-11-27T17:00:00Z");
+    failedCommand = "schedule bind-worker";
+    await assert.rejects(pulse, /Fixture transient CLI failure/);
+    assert.equal(launches.length, 1);
+    const first = launches[0];
+    assert.equal(runCLI("schedule", "attempts", first.occurrence)[0].worker, null);
+    const untouched = snapshot().occurrences.find(row => row.state === "launching" && row.id !== first.occurrence);
+    assert.ok(untouched);
+    await Promise.all([pulse(), pulse()]);
+    assert.equal(launches.length, 2);
+    assert.equal(launches[1].occurrence, untouched.id);
+    assert.equal(runCLI("schedule", "attempts", first.occurrence)[0].worker, first.worker);
+    const attempts = runCLI("schedule", "attempts", untouched.id);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].launch_requested, clock);
+    const [arrival, weekly] = [launches.find(job => job.occurrence === event),
+        launches.find(job => job.occurrence !== event)];
+    const start = job => runCLI("schedule", "start", job.occurrence, job.token);
+    const finish = job => runCLI("schedule", "finish", job.occurrence, job.token,
+        "--decision", "done", "--evidence", "verified private receipt");
+    assert.equal(start(arrival).evidence, "fixture source");
+    assert.deepEqual(start(arrival), {start: false});
+    assert.deepEqual(finish(arrival), {state: "done"});
+    assert.deepEqual(finish(arrival), {state: "done"});
+    assert.throws(() => ack(old.revision), /reload the primary snapshot/i);
+    const restarted = observeAll();
+    assert.ok(restarted.revision > old.revision);
+    assert.ok(restarted.pending.some(change => change.subject === event));
+    assert.equal(restarted.occurrences.find(row => row.id === event).receipt, "verified private receipt");
+    assert.deepEqual(ack(restarted.revision), {acknowledged: restarted.revision});
+    assert.equal(snapshot().pending.length, 0);
+    assert.throws(() => ack(old.revision), /reload the primary snapshot/i);
+    assert.throws(() => ack(restarted.revision + 1), /reload the primary snapshot/i);
+
+    const attemptOf = (job, attempt) => snapshot().attempts.find(
+        row => row.id === job.occurrence && row.attempt === attempt);
+    const reviewAttempt = (job, attempt) => runCLI("schedule", "review-attempt", job.occurrence,
+        job.worker, String(attempt), "--evidence", "verified attempt result");
+    const deliverAttempt = (job, attempt) => runCLI("schedule", "delivered-attempt", job.occurrence,
+        job.worker, String(attempt), "--evidence", "result posted to primary");
+    assert.throws(() => reviewAttempt(arrival, 1), /confirm the worker ended/i);
+    await pulse();
+    assert.deepEqual(archiveCalls, []);
+    ends.set(arrival.worker, "completed");
+    await pulse();
+    assert.equal(attemptOf(arrival, 1).terminal, "completed");
+    assert.equal(attemptOf(arrival, 1).outcome, "verified private receipt");
+    assert.throws(() => deliverAttempt(arrival, 1), /review and delivery/i);
+    reviewAttempt(arrival, 1);
+    await pulse();
+    assert.deepEqual(archiveCalls, []);
+    deliverAttempt(arrival, 1);
+    ends.delete(arrival.worker);
+    await pulse();
+    assert.deepEqual(archiveCalls, []);
+    ends.set(arrival.worker, "completed");
+    archiveVisible = false;
+    await pulse();
+    assert.deepEqual(archiveCalls, [arrival.worker]);
+    assert.equal(attemptOf(arrival, 1).archived, null);
+    archiveVisible = true;
+    await pulse();
+    assert.deepEqual(archiveCalls, [arrival.worker]);
+    assert.equal(attemptOf(arrival, 1), undefined);
+    const [archivedAttempt] = runCLI("schedule", "attempts", event);
+    assert.equal(archivedAttempt.worker, arrival.worker);
+    assert.equal(archivedAttempt.archived, clock);
+    assert.ok(archivedAttempt.reviewed && archivedAttempt.delivered);
+
+    ends.set(weekly.worker, "interrupted");
+    await pulse();
+    await pulse();
+    assert.equal(launches.length, 3);
+    const retried = launches[2];
+    assert.equal(retried.occurrence, weekly.occurrence);
+    assert.notEqual(retried.token, weekly.token);
+    assert.equal(attemptOf(weekly, 1).worker, weekly.worker);
+    assert.equal(attemptOf(weekly, 1).terminal, "interrupted");
+    assert.equal(attemptOf(retried, 2).worker, retried.worker);
+    assert.throws(() => reviewAttempt(retried, 1), /does not match/i);
+    reviewAttempt(weekly, 1);
+    deliverAttempt(weekly, 1);
+    await pulse();
+    assert.deepEqual(archiveCalls, [arrival.worker, weekly.worker]);
+    assert.throws(() => start(weekly), /claim changed/i);
+    assert.equal(start(retried).start, true);
+    ends.set(retried.worker, "failed");
+    assert.deepEqual(await pulse(), {occurrences_to_review: [retried.occurrence]});
+    const stale = observeAll();
+    denyLaunch = true;
+    advance("2026-11-27T20:00:00Z");
+    const deniedEvent = ready("source-2").id;
+    assert.equal(await pulse(), null);
+    assert.equal(launches.length, 3);
+    assert.throws(() => runCLI("schedule", "review", retried.occurrence, "--revision", String(stale.revision),
+        "--decision", "retry", "--evidence", "stale review"), /reload the primary snapshot/i);
+    const reviewState = observeAll();
+    runCLI("schedule", "review", retried.occurrence, "--revision", String(reviewState.revision),
+        "--decision", "cancel", "--evidence", "verified failed worker");
+    advance("2026-11-30T16:30:00Z");
+    const callsBeforeDenial = nativeLaunchCalls;
+    const blocked = await pulse();
+    assert.equal(blocked?.worker_launches_pending?.length, 2);
+    assert.ok(blocked.worker_launches_pending.includes(deniedEvent));
+    assert.equal(runCLI("schedule", "attempts", deniedEvent)[0].worker, null);
+    assert.equal(nativeLaunchCalls, callsBeforeDenial + 2);
+    assert.equal(await pulse(), null);
+    assert.equal(nativeLaunchCalls, callsBeforeDenial + 2);
+    advance("2026-11-30T17:31:00Z");
+    const failure = await pulse();
+    assert.equal(failure.occurrences_to_review.length, 2);
+    assert.ok(failure.occurrences_to_review.includes(deniedEvent));
+    assert.equal(launches.length, 3);
+    assert.equal(await pulse(), null);
+    const late = snapshot().occurrences.find(row => row.routine === "late-friday");
+    assert.equal(late.state, "review");
+    assert.equal(late.due, Date.parse("2026-11-27T17:55:00Z") / 1000);
+    const savedManifest = dispatcher.manifest();
+    dispatcher.saveManifest({...savedManifest, max_delegation_depth: 0});
+    assert.equal(await pulse(), null);
+    dispatcher.saveManifest(savedManifest);
+
+    const resolve = (id, decision) => runCLI("schedule", "review", id, "--revision", String(observeAll().revision),
+        "--decision", decision, "--evidence", "verified occurrence disposition");
+    assert.throws(() => resolve(deniedEvent, "retry"), /confirmed terminal worker/i);
+    resolve(deniedEvent, "cancel");
+    denyLaunch = false;
+    launchMode = "queued";
+    ready("queued-event");
+    await pulse();
+    const queued = launches.at(-1);
+    assert.equal(attemptOf(queued, 1).client, queued.client);
+    assert.equal(attemptOf(queued, 1).worker, null);
+    const conflicting = (suffix, overrides) => ({
+        id: "33333333-3333-4333-8333-00000000000" + suffix,
+        title: queued.title, kind: "codex", projectId, cwd: projectDir, hostId, prompt: queued.prompt, ...overrides,
+    });
+    conflictingChats = [
+        conflicting(1, {projectId: "another-project"}),
+        conflicting(2, {hostId: "another-host"}),
+        conflicting(3, {prompt: weekly.prompt}),
+        conflicting(4, {source: sourceChatId}),
+        conflicting(5, {clientThreadId: "another-queued-reference"}),
+    ];
+    await pulse();
+    assert.equal(attemptOf(queued, 1).worker, null);
+    assert.equal(launches.length, 4);
+    hiddenWorker = undefined;
+    await pulse();
+    assert.equal(attemptOf(queued, 1).worker, queued.worker);
+    assert.equal(start(queued).start, true);
+    assert.equal(start(queued).start, false);
+    assert.equal(finish(queued).state, "done");
+    assert.equal(launches.length, 4);
+
+    launchMode = "ambiguous";
+    ready("interrupted-launch");
+    const pendingLaunch = await pulse();
+    const interrupted = launches.at(-1);
+    assert.deepEqual(pendingLaunch, {worker_launches_pending: [interrupted.occurrence]});
+    launchMode = "ready";
+    assert.equal(attemptOf(interrupted, 1).worker, null);
+    assert.throws(() => runCLI("schedule", "bind-worker", interrupted.occurrence, weekly.worker, weekly.token), /claim changed/i);
+    const interruptedChat = {id: interrupted.worker, title: interrupted.title, kind: "codex", projectId, cwd: projectDir, hostId};
+    conflictingChats = [{...interruptedChat, id: "44444444-4444-4444-8444-444444444443", prompt: interrupted.prompt}];
+    const longHistory = (duplicate, archivedDuplicate = false) => ({archived, cursor}) => {
+        if (archived && !archivedDuplicate) return {threads: [], nextCursor: null};
+        const page = Number(cursor ?? "1");
+        return {
+            threads: !archived && page === 1 ? [interruptedChat] :
+                page === 6 && duplicate && archived === archivedDuplicate ? conflictingChats : [],
+            nextCursor: page < 6 ? String(page + 1) : null,
+        };
+    };
+    for (const archived of [false, true]) {
+        recoveryHistory = longHistory(true, archived);
+        await pulse();
+        assert.equal(attemptOf(interrupted, 1).worker, null,
+            "A competing worker on page six keeps recovery unbound");
+    }
+    conflictingChats[0].truncated = true;
+    recoveryHistory = longHistory(true);
+    await pulse();
+    assert.equal(attemptOf(interrupted, 1).worker, null, "A truncated competing assignment cannot establish uniqueness");
+    recoveryHistory = ({archived}) => ({threads: archived ? [] : [interruptedChat], nextCursor: "repeated"});
+    await pulse();
+    assert.equal(attemptOf(interrupted, 1).worker, null, "A cursor loop cannot establish uniqueness");
+    const creates = nativeLaunchCalls;
+    async function assertRecoveryPending(shape) {
+        await pulse();
+        assert.equal(attemptOf(interrupted, 1).worker, null, shape);
+        assert.equal(nativeLaunchCalls, creates, shape);
+    }
+    const competitor = conflictingChats[0];
+    competitor.truncated = false;
+    competitor.prompt = weekly.prompt;
+    for (const [shape, changePage] of historyCases) {
+        recoveryHistory = ({archived}) => {
+            const page = {threads: archived ? [] : [interruptedChat, {...conflictingChats[0]}], nextCursor: null};
+            if (!archived) changePage(page);
+            return page;
+        };
+        await assertRecoveryPending(shape);
+    }
+    competitor.prompt = interrupted.prompt;
+    recoveryHistory = ({archived}) => ({
+        threads: archived ? [{...competitor, projectId: null}] : [interruptedChat], nextCursor: null,
+    });
+    await assertRecoveryPending("unknown project for an exact archived assignment");
+    competitor.prompt = weekly.prompt;
+    for (const [shape, changeDetail] of turnCases) {
+        recoveryDetail = ({threadId, detail}) => {
+            if (threadId === competitor.id) changeDetail(detail);
+            return detail;
+        };
+        await assertRecoveryPending(shape);
+    }
+    const itemContinuation = changePage => ({threadId, detail, cursor, itemCursor}) => {
+        if (threadId !== competitor.id) return detail;
+        const [turn] = detail.turns;
+        if (itemCursor) {
+            assert.equal(itemCursor, "older-items");
+            const page = {...recoveryFixture.itemPage, threadId, turnId: turn.id, items: turn.items};
+            changePage?.(page);
+            return page;
+        }
+        turn.items = [{id: "newer-item", type: "agentMessage"}];
+        turn.nextItemCursor = "older-items";
+        if (!cursor) {
+            turn.id = "newer-turn";
+            detail.page = {...detail.page, nextCursor: "older-turn", hasMore: true};
+        }
+        return detail;
+    };
+    // The foreign continuation contains the only exact assignment in this view.
+    competitor.prompt = interrupted.prompt;
+    recoveryHistory = ({archived}) => ({threads: archived ? [] : [competitor], nextCursor: null});
+    recoveryDetail = itemContinuation(itemCases[0][1]);
+    await assertRecoveryPending("a foreign page cannot establish a match");
+    recoveryHistory = ({archived}) => ({
+        threads: archived ? [{...competitor, projectId: null}] : [interruptedChat], nextCursor: null,
+    });
+    competitor.prompt = weekly.prompt;
+    for (const [shape, changePage] of itemCases) {
+        recoveryDetail = itemContinuation(changePage);
+        await assertRecoveryPending(shape);
+    }
+    recoveryDetail = undefined;
+    const historyHost = fakeHost();
+    historyHost.seedThread({
+        thread: {...recoveryFixture.detail.thread, ...interruptedChat},
+        projectId,
+    });
+    historyHost.seedHistory(3000, {archived: true, project: nativeProject, updatedAt: clock});
+    let archivedRows = 0;
+    const overflowDesktop = {
+        ...desktop,
+        async mcp__codex_app__list_threads(args) {
+            const response = await historyHost.tools.mcp__codex_app__list_threads(args);
+            if (args.archived) archivedRows += JSON.parse(response.content[0].text).threads.length;
+            return response;
+        },
+    };
+    const overflow = await desktopHeartbeat(overflowDesktop, projectDir, {automationId: saved.id});
+    assert.equal(archivedRows, 300, "An unknown worker scans only the bounded recent launch window");
+    assert.match(overflow.worker_recovery_errors[0].error, /exceeds the recovery limit/);
+    assert.equal(attemptOf(interrupted, 1).worker, null);
+    assert.equal(nativeLaunchCalls, creates, "The incomplete scan preserves the launch claim");
+    recoveryHistory = ({archived, cursor}) => archived
+        ? {threads: [{...competitor, projectId: null}], nextCursor: null}
+        : longHistory(false)({archived, cursor});
+    recoveryDetail = itemContinuation();
+    await pulse();
+    recoveryDetail = undefined;
+    assert.equal(attemptOf(interrupted, 1).worker, interrupted.worker,
+        "Recovery binds after exhausting the native history and establishing uniqueness");
+    recoveryHistory = undefined;
+    conflictingChats = [];
+    assert.equal(launches.length, 5);
+    assert.equal(start(interrupted).start, true);
+    ends.set(interrupted.worker, "failed");
+    await pulse();
+    assert.equal(attemptOf(interrupted, 1).terminal, "failed");
+
+    const carried = ready("pending-across-approval").id;
+    const oldBinding = runCLI("schedule", "status");
+    assert.equal(oldBinding.verified_turn, laterTick.id);
+    for (const path of [join(fleet, "heartbeat.js"), join(fleet, "codexos.py"), join(projectDir, "AGENTS.md")]) {
+        const original = readFileSync(path, "utf8");
+        const suffix = path.endsWith(".js") ? "// Fixture revision" : "# Fixture revision";
+        try {
+            writeFileSync(path, original + "\n" + suffix + "\n");
+            const changed = await dispatcher.run();
+            assert.equal(changed.status, "schedule_approval_pending");
+            assert.match(changed.revision, /^[a-f0-9]{64}$/);
+            assert.notEqual(changed.revision, proposal.revision);
+            assert.deepEqual(runCLI("schedule", "status"), {});
+            assert.throws(() => bind(saved.id), /must match .* plan revision/);
+            assert.equal(await pulse(), null);
+        } finally {
+            writeFileSync(path, original);
+        }
+        assert.equal(runCLI("schedule", "status").plan, proposal.revision);
+    }
+    // Leave the operating window while editing and reapproving the same workload.
+    advance("2026-11-30T18:05:00Z");
+    const routineFile = join(projectDir, "routines/arrival.md");
+    writeFileSync(routineFile, "Exercise the revised disposable workload.\n");
+    const planRevision = cli("provision-bot", "delegated").onboarding.dispatcher.revision;
+    assert.notEqual(planRevision, proposal.revision);
+    assert.equal(await pulse(), null);
+    bind(saved.id, planRevision);
+    assert.throws(() => runCLI("schedule", "complete-tick", "--automation", saved.id, "--project", projectId,
+        "--chat", chatId, "--dispatcher-thread", dispatcherThreadId, "--plan", planRevision, "--generation", oldBinding.generation), /binding changed/);
+    assert.equal(ready("pending-across-approval").id, carried);
+    assert.equal(ready("source-1").id, event);
+    assert.equal(ready("interrupted-launch").id, interrupted.occurrence);
+    assert.deepEqual(await pulse(), {first_tick: true});
+    assert.deepEqual(runCLI("schedule", "confirm-tick", "--generation", oldBinding.generation,
+        "--turn", laterTick.id, "--started", String(clock - 1), "--completed", String(clock + 1)), {verified: false});
+    assert.equal(runCLI("schedule", "status").verified_turn, null);
+    assert.equal(launches.length, 5);
+    assert.equal(snapshot().occurrences.find(row => row.id === carried).state, "ready");
+    assert.equal(snapshot().occurrences.find(row => row.id === event).state, "done");
+    assert.equal(snapshot().occurrences.find(row => row.id === interrupted.occurrence).state, "review");
+    assert.throws(() => resolve(interrupted.occurrence, "retry"), /current plan/i);
+    resolve(interrupted.occurrence, "cancel");
+    advance("2026-12-04T16:45:00Z");
+    await pulse();
+    assert.equal(launches.length, 6);
+    const revised = launches.at(-1);
+    assert.equal(revised.occurrence, carried);
+    assert.equal(start(revised).start, true);
+    assert.equal(finish(revised).state, "done");
+
+    ack(observeAll().revision);
+    for (let index = 0; index < 43; index++) ready("pagination-" + index);
+    const firstPage = snapshot();
+    assert.equal(firstPage.pending.length, 20);
+    assert.throws(() => ack(firstPage.revision), /was not observed/i);
+    assert.throws(() => continueSnapshot(firstPage, firstPage.revision), /skipped a page/i);
+    assert.throws(() => continueSnapshot(firstPage, firstPage.next_after + 1), /skipped a page/i);
+    const secondPage = continueSnapshot(firstPage);
+    assert.equal(secondPage.pending.length, 20);
+    assert.throws(() => ack(firstPage.revision), /was not observed/i);
+    ready("pagination-superseding-update");
+    assert.throws(() => continueSnapshot(secondPage), /reload the primary snapshot/i);
+    const replacementPage = snapshot();
+    assert.equal(replacementPage.next_after, firstPage.next_after);
+    assert.throws(() => continueSnapshot(firstPage), /reload the primary snapshot/i);
+    const lastPage = continueSnapshot(continueSnapshot(replacementPage));
+    assert.equal(lastPage.pending.length, 4);
+    assert.equal(lastPage.next_after, null);
+    assert.deepEqual(ack(lastPage.revision), {acknowledged: lastPage.revision});
+    assert.equal(snapshot().pending.length, 0);
+}
+
+module.exports = {checkDelegatedHeartbeat};

@@ -381,6 +381,38 @@
         if (matches.length !== 1 || matches[0].projectId !== project)
             throw Error("The heartbeat project differs from its approved native registration");
 
+        async function launchWorkers(work) {
+            const pendingLaunches = [];
+            for (const job of work) {
+                const prompt = workerPrompt(job);
+                const {launch} = await cli(["schedule request-worker", job.id, job.token].join(" "));
+                if (!launch) continue;
+                let worker;
+                try {
+                    worker = await nativeJson(tools.mcp__codex_app__create_thread, {
+                        title: scheduledTitle(job), prompt,
+                        target: {type: "project", projectId: project, environment: {type: "local"}},
+                    });
+                } catch {
+                    // A native error can arrive after creation. Retain the claim for read-only recovery.
+                    pendingLaunches.push(job.id);
+                    continue;
+                }
+                const expectedProject = worker?.projectId == null || worker.projectId === project;
+                if (expectedProject && worker?.hostId === "local" && validChat(worker.threadId) &&
+                    worker.threadId !== chat && worker.threadId !== dispatcher && worker.clientThreadId == null) {
+                    await cli(["schedule bind-worker", job.id, worker.threadId, job.token].join(" "));
+                } else if (expectedProject && (worker?.hostId == null || worker.hostId === "local") && !worker?.threadId &&
+                           typeof worker?.clientThreadId === "string" && worker.clientThreadId.trim() &&
+                           worker.clientThreadId.length <= 4096 && !worker.clientThreadId.includes("\0")) {
+                    await cli(["schedule queued", job.id, job.token, "--client=" + quote(worker.clientThreadId)].join(" "));
+                } else {
+                    pendingLaunches.push(job.id);
+                }
+            }
+            return pendingLaunches;
+        }
+
         const binding = " --chat " + chat + " --project " + quote(project) + " --automation " + automation;
         const issues = [];
         if (rotationPending) {
@@ -406,7 +438,6 @@
             ![result.workers, result.archives, result.alerts].every(rows => Array.isArray(rows) && rows.every(validAttempt)))
             throw Error("Invalid scheduled attempt");
         const attention = new Map(result.alerts.map(job => [job.id, job.attempt]));
-        const pendingLaunches = [];
         let recovered = [], recoveryErrors = [];
         try {
             ({recovered, errors: recoveryErrors} = await recoverWorkers(result.recover, project, chat, dispatcher));
@@ -453,33 +484,7 @@
             await cli(["schedule archived-attempt", id, worker, attempt].join(" "));
         }
 
-        for (const job of result.work) {
-            const prompt = workerPrompt(job);
-            const {launch} = await cli(["schedule request-worker", job.id, job.token].join(" "));
-            if (!launch) continue;
-            let worker;
-            try {
-                worker = await nativeJson(tools.mcp__codex_app__create_thread, {
-                    title: scheduledTitle(job), prompt,
-                    target: {type: "project", projectId: project, environment: {type: "local"}},
-                });
-            } catch {
-                // A native error can arrive after creation. Retain the claim for read-only recovery.
-                pendingLaunches.push(job.id);
-                continue;
-            }
-            const expectedProject = worker?.projectId == null || worker.projectId === project;
-            if (expectedProject && worker?.hostId === "local" && validChat(worker.threadId) &&
-                worker.threadId !== chat && worker.threadId !== dispatcher && worker.clientThreadId == null) {
-                await cli(["schedule bind-worker", job.id, worker.threadId, job.token].join(" "));
-            } else if (expectedProject && (worker?.hostId == null || worker.hostId === "local") && !worker?.threadId &&
-                       typeof worker?.clientThreadId === "string" && worker.clientThreadId.trim() &&
-                       worker.clientThreadId.length <= 4096 && !worker.clientThreadId.includes("\0")) {
-                await cli(["schedule queued", job.id, job.token, "--client=" + quote(worker.clientThreadId)].join(" "));
-            } else {
-                pendingLaunches.push(job.id);
-            }
-        }
+        const pendingLaunches = await launchWorkers(result.work);
         if (attention.size) {
             try {
                 await native(tools.mcp__codex_app__send_message_to_thread, {

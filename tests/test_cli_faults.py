@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from phase0_faults import ABORTED_AFTER_READ, CLI_TIMEOUT, abort_after_cli_read, hold_writer, read_without_busy_wait
+from cli_faults import ABORTED_AFTER_READ, CLI_TIMEOUT, abort_after_cli_read, hold_writer, read_without_busy_wait
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = "11111111-1111-4111-8111-111111111111"
@@ -59,7 +59,7 @@ class DisposableFleet(unittest.TestCase):
         return first, repeated
 
 
-class Phase1ReadContention(DisposableFleet):
+class ReadContention(DisposableFleet):
     def setUp(self):
         super().setUp()
         self.preference("Plain text", "Initial preference")
@@ -85,14 +85,14 @@ class Phase1ReadContention(DisposableFleet):
             [self.cli("memory", "preferences"), self.cli("mailbox", "list", cwd=self.specialist)], self.committed,
         )
 
-    def test_phase1_reads_committed_records_while_writers_hold_transactions(self):
+    def test_reads_committed_records_while_writers_hold_transactions(self):
         self.assertEqual(
             [(result.returncode, self.payload(result)) for result in (self.preference_read, self.mailbox_read)],
             [(0, rows) for rows in self.committed],
         )
 
 
-class Phase2PreferenceConflict(DisposableFleet):
+class PreferenceConflict(DisposableFleet):
     def setUp(self):
         super().setUp()
         manifest = self.chief / "bot.json"
@@ -106,7 +106,7 @@ class Phase2PreferenceConflict(DisposableFleet):
         self.recalled = self.cli("memory", "preferences")
         self.recovered = self.cli("state", "recover", "--chat", CHAT)["working_memory"]["preferences"]
 
-    def test_phase2_unresolved_conflict_preserves_the_previous_preference(self):
+    def test_unresolved_conflict_preserves_the_previous_preference(self):
         self.assertEqual(
             [[(row["key"], row["rev"], row["content"]) for row in rows]
              for rows in (self.recalled, self.recovered)],
@@ -114,7 +114,7 @@ class Phase2PreferenceConflict(DisposableFleet):
         )
 
 
-class Phase3ReflectionCrash(DisposableFleet):
+class ReflectionCrashRecovery(DisposableFleet):
     def setUp(self):
         super().setUp()
         self.cli("feedback", "review-feedback", "--subject", "Report", "--outcome", "Keep concise",
@@ -123,7 +123,7 @@ class Phase3ReflectionCrash(DisposableFleet):
             "reflect", "feedback_for_review", "id", "review-feedback", self.chief,
         )
 
-    def test_phase3_reflect_redelivers_unacknowledged_feedback_after_crash(self):
+    def test_reflect_redelivers_unacknowledged_feedback_after_crash(self):
         self.assertEqual(self.repeated, self.first)
         for _ in range(2):
             self.assertEqual(self.cli("memory", "reflect", "--ack", "review-feedback"),
@@ -131,7 +131,7 @@ class Phase3ReflectionCrash(DisposableFleet):
         self.assertIsNone(self.cli("reflect"))
 
 
-class Phase3MailboxCrash(DisposableFleet):
+class MailboxCrashRecovery(DisposableFleet):
     def setUp(self):
         super().setUp()
         assignment = self.assign_mail()
@@ -140,7 +140,7 @@ class Phase3MailboxCrash(DisposableFleet):
         )
         self.assertEqual(self.cli("mailbox", "list", cwd=self.specialist), [assignment])
 
-    def test_phase3_heartbeat_redelivers_unacknowledged_mail_after_crash(self):
+    def test_heartbeat_redelivers_unacknowledged_mail_after_crash(self):
         self.assertEqual(self.repeated, self.first)
         denied = self.run_cli("heartbeat", "--ack", "review-report", cwd=self.chief)
         self.assertNotEqual(denied.returncode, 0)

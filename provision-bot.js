@@ -170,8 +170,9 @@
                 return status("routine_history_pending", "Restore access to the native routine history, then resume.", details);
             }
         }
-        if (plan.dispatcher) {
-            const {minutes, window, timezone, revision, review} = plan.dispatcher;
+        return plan.dispatcher ? dispatcherReadiness(plan.dispatcher) : status("ready", null, {...main, setupReady: true});
+
+        async function dispatcherReadiness({minutes, window, timezone, revision, review}) {
             const schedule = {minutes, window, timezone};
             const marker = "CodexOS heartbeat verified: " + id + " " + revision;
             const scheduledPrompt = [
@@ -223,8 +224,8 @@
             } catch {
                 return status("routine_history_pending", "Restore access to the native heartbeat history, then resume.", details);
             }
+            return status("ready", null, {...main, setupReady: true});
         }
-        return status("ready", null, {...main, setupReady: true});
     }
 
     let chats;
