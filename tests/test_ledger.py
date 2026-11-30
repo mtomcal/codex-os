@@ -119,6 +119,53 @@ class LedgerCommands(unittest.TestCase):
         self.assertEqual(records[0]["supersedes"], 2)
         self.assertEqual(records[0]["evidence"], "confirmed")
 
+    def test_disputed_preference_keeps_operator_revision_until_resolved(self):
+        options = ("--category", "preference", "--source", "operator")
+        active = self.command("memory", "add", "format", "Use text", *options, "--evidence", "first turn")
+        pending = self.command("memory", "add", "format", "Use tables", *options, "--evidence", "second turn")
+        self.assertEqual((active["status"], pending["status"]), ("active", "disputed"))
+        self.assertEqual(self.command("memory", "preferences"), [{
+            "key": "format", "rev": 1, "content": "Use text", "source": "operator",
+            "evidence": "first turn", "pending_conflict": True,
+        }])
+        retried = self.command("memory", "add", "format", "Use tables", *options, "--evidence", "second turn")
+        self.assertEqual(retried, pending)
+        self.command("memory", "resolve", "format", "2", "--latest", "2",
+                     "--source", "operator", "--evidence", "reviewed")
+        self.assertEqual(self.command("memory", "preferences"), [{
+            "key": "format", "rev": 3, "content": "Use tables", "source": "operator", "evidence": "reviewed",
+        }])
+
+    def test_search_combines_keyword_relevance_and_recency(self):
+        def save(key, content, *options):
+            self.command("memory", "add", key, content, "--source", "report", "--evidence", "fixture", *options)
+
+        save("older", "marble archive")
+        save("irrelevant", "cedar archive")
+        save("expired", "marble archive", "--expires", "2025-01-01T00:00Z")
+        self.stamp += 60 * 86400
+        save("newer", "marble archive")
+        save("dense", "marble marble")
+        save("secret", "marble archive", "--category", "preference")
+        self.assertEqual([row["key"] for row in self.command("memory", "search", "Marble")],
+                         ["dense", "newer", "older"])
+        self.assertEqual([row["key"] for row in self.command("memory", "search", '"marble" (archive)*')],
+                         ["newer", "older"])
+        self.assertEqual(self.command("memory", "search", "NEAR(marble OR *)"), [])
+        self.assertEqual(self.command("memory", "search", '"*()"'), [])
+        query = " ".join(f"word{index}" for index in range(33))
+        with self.assertRaisesRegex(ValueError, "32 distinct words"):
+            self.command("memory", "search", query)
+
+    def test_search_returns_only_active_revisions(self):
+        args = ("--source", "report", "--evidence", "fixture")
+        self.command("memory", "add", "arch", "granite landmark", *args)
+        self.command("memory", "add", "arch", "sandstone landmark", *args)
+        self.assertEqual(self.command("memory", "search", "landmark"), [])
+        self.command("memory", "resolve", "arch", "2", "--latest", "2", *args)
+        self.assertEqual(self.command("memory", "search", "granite"), [])
+        self.assertEqual([row["rev"] for row in self.command("memory", "search", "sandstone")], [3])
+
     def test_reflection_archives_expiry_and_routes_feedback_once(self):
         self.command("memory", "add", "temp", "Feature enabled", "--source", "report", "--evidence", "run 16",
                      "--expires", "2025-01-01T00:00Z")

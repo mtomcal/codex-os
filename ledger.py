@@ -30,6 +30,8 @@ COMMIT = {
 }
 STATES = {"workload": WORK, "commitment": COMMIT}
 INITIAL = {"workload": "proposed", "commitment": "open"}
+SEARCH_CATEGORIES = ("fact", "lesson", "decision", "episode")
+WORKING_MEMORY_BYTES = 2048
 
 
 def now():
@@ -83,6 +85,37 @@ def install(db):
     for statement in statements:
         db.execute(statement)
     permission_plan.install(db)
+    if "pinned" not in {column[1] for column in db.execute("PRAGMA table_info(ledger_memory)")}:
+        db.execute("ALTER TABLE ledger_memory ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ledger_memory_fts'").fetchone():
+        return
+
+    db.execute("CREATE VIRTUAL TABLE ledger_memory_fts USING fts5(key, content)")
+    categories = ", ".join(f"'{category}'" for category in SEARCH_CATEGORIES)
+    db.execute(f"""INSERT INTO ledger_memory_fts(rowid,key,content)
+        SELECT rowid,key,content FROM ledger_memory WHERE category IN ({categories})""")
+    insert = f"""INSERT INTO ledger_memory_fts(rowid,key,content)
+        SELECT new.rowid,new.key,new.content WHERE new.category IN ({categories});"""
+    delete = "DELETE FROM ledger_memory_fts WHERE rowid=old.rowid;"
+    for event, body in (("insert", insert), ("update", f"{delete} {insert}"), ("delete", delete)):
+        db.execute(f"""CREATE TRIGGER ledger_memory_fts_{event} AFTER {event} ON ledger_memory
+            BEGIN {body} END""")
+
+
+def import_setup_preferences(db, preferences):
+    for index, content in enumerate(preferences, 1):
+        key = f"setup-preference-{index}"
+        db.execute("""INSERT INTO ledger_memory(key,rev,content,category,source,evidence,observed,
+            verified,confidence,status) SELECT ?,1,?,'preference','operator','bot.json',0,0,'high','active'
+            WHERE NOT EXISTS (SELECT 1 FROM ledger_memory WHERE key=? OR
+            (category='preference' AND source='operator' AND content=?))""", (key, content, key, content))
+
+
+def bounded_limit(value, maximum):
+    limit = int(value)
+    if not 1 <= limit <= maximum:
+        raise argparse.ArgumentTypeError(f"enter a limit from 1 to {maximum}")
+    return limit
 
 
 def commands(subparsers):
@@ -126,7 +159,13 @@ def commands(subparsers):
                                help="Release the original hot file after reviewing provenance and pins")
     memory = subparsers.add_parser("memory", help="Maintain source-attributed private knowledge").add_subparsers(dest="action", required=True)
     memory.add_parser("preferences", help="Read current operator preferences at startup")
-    memory.add_parser("index", help="Print active private records with source and evidence references")
+    index = memory.add_parser("index", help="Print a page of active private records")
+    index.add_argument("--limit", type=lambda value: bounded_limit(value, 50), default=50)
+    index.add_argument("--after", type=identifier, help="Continue after the last key on the previous page")
+    search = memory.add_parser("search", help="Search active long-term memory by literal terms")
+    search.add_argument("query")
+    search.add_argument("--category", choices=SEARCH_CATEGORIES)
+    search.add_argument("--limit", type=lambda value: bounded_limit(value, 25), default=10)
     ls = memory.add_parser("list")
     ls.add_argument("--all", action="store_true", help="Include archived history")
     ls.add_argument("--key", type=identifier)
@@ -135,9 +174,10 @@ def commands(subparsers):
     add.add_argument("content", type=prose)
     add.add_argument("--source", type=prose, required=True)
     add.add_argument("--evidence", type=prose, required=True)
-    add.add_argument("--category", choices=("fact", "lesson", "decision", "episode", "preference"), default="fact")
+    add.add_argument("--category", choices=(*SEARCH_CATEGORIES, "preference"), default="fact")
     add.add_argument("--confidence", choices=("low", "medium", "high"), default="medium")
     add.add_argument("--expires", type=instant)
+    add.add_argument("--pin", action="store_true", help="Include a high-confidence fact in working memory")
     add.add_argument("--replace", type=int, metavar="REV",
                      help="With --quiet, replace the latest reviewed revision in one write")
     resolve = memory.add_parser("resolve", help="Select the supported version of a fact after evidence review")
@@ -311,10 +351,65 @@ def strategic(db):
 
 
 def preferences(db):
-    return [dict(row) for row in db.execute("""SELECT key,content,source,evidence,rev
-        FROM ledger_memory WHERE category='preference' AND source='operator'
-        AND status='active' AND (expires IS NULL OR expires>?)
-        ORDER BY verified DESC,key LIMIT 100""", (now(),))]
+    rows = db.execute("""SELECT active.key,active.content,active.source,active.evidence,active.rev,
+        EXISTS(SELECT 1 FROM ledger_memory AS pending WHERE pending.key=active.key
+               AND pending.status='disputed' AND (pending.expires IS NULL OR pending.expires>:now)) AS conflict
+        FROM ledger_memory AS active WHERE active.category='preference' AND active.source='operator'
+        AND active.status='active' AND (active.expires IS NULL OR active.expires>:now)
+        ORDER BY active.verified DESC,active.key LIMIT 100""", {"now": now()})
+    result = []
+    for row in rows:
+        record = dict(row)
+        if record.pop("conflict"):
+            record["pending_conflict"] = True
+        result.append(record)
+    return result
+
+
+def working_memory(db):
+    work = summary(db)
+    fields = ("id", "title", "state", "next_action")
+    for records in work.values():
+        records[:] = [{field: row[field] for field in fields} for row in records]
+    facts = [dict(row) for row in db.execute("""SELECT key,content,source,evidence,rev FROM ledger_memory
+        WHERE category='fact' AND pinned=1 AND confidence='high' AND status='active'
+        AND (expires IS NULL OR expires>?) ORDER BY verified DESC,key LIMIT 20""", (now(),))]
+    candidates = {"preferences": preferences(db), **work, "pinned_facts": facts}
+    result = {category: [] for category in candidates}
+
+    # Take turns across categories so a long list of preferences cannot crowd out work and pins.
+    for index in range(max(map(len, candidates.values()))):
+        for category, records in candidates.items():
+            if index >= len(records):
+                continue
+            selected = result[category]
+            selected.append(records[index])
+            # Include the additional indentation when serialized inside the recovery object.
+            encoded = json.dumps(result, indent=2, ensure_ascii=False)
+            if len(encoded.encode("utf-8")) + 2 * encoded.count("\n") > WORKING_MEMORY_BYTES:
+                selected.pop()
+    return result
+
+
+def memory_search(db, query, category, limit):
+    # Quote every word so MATCH treats FTS5 operators as search terms.
+    terms = dict.fromkeys(re.findall(r"[^\W_]+", query))
+    if not terms:
+        return []
+    if len(terms) > 32:
+        raise ValueError("Search accepts up to 32 distinct words")
+    if db is None:
+        return []
+    literal = " AND ".join(f'"{term}"' for term in terms)
+    return [dict(row) for row in db.execute("""SELECT m.* FROM ledger_memory_fts
+        JOIN ledger_memory AS m ON m.rowid=ledger_memory_fts.rowid
+        WHERE ledger_memory_fts MATCH :query AND m.status='active'
+        AND (m.expires IS NULL OR m.expires>:now) AND (:category IS NULL OR m.category=:category)
+        ORDER BY bm25(ledger_memory_fts, 2.0, 1.0) *
+            (1.0 + 0.25 / (1.0 + max(0, :now-coalesce(m.verified,0)) / :recency_window)),
+            m.verified DESC,m.key,m.rev DESC LIMIT :limit""",
+        {"query": literal, "category": category, "limit": limit, "now": now(),
+         "recency_window": 30 * 86400.0})]
 
 
 def markdown_text(value):
@@ -331,18 +426,18 @@ def memory_reference(value):
     return markdown_text(value)
 
 
-def memory_index(db=None):
+def memory_index(db=None, *, limit, after):
     lines = ["# Active private memory"]
-    if db is not None and db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_memory'"
-    ).fetchone():
-        records = db.execute("""SELECT key,rev,content,source,evidence FROM ledger_memory
-            WHERE status='active' AND (expires IS NULL OR expires>?) ORDER BY key,rev DESC""", (now(),))
-        for key, revision, content, source, evidence in records:
-            lines.extend(("", f"- `{key}` (revision {revision}) {markdown_text(content)}",
-                          f"  Source {memory_reference(source)} · Evidence {memory_reference(evidence)}"))
-    if len(lines) == 1:
+    records = [] if db is None else list(db.execute("""SELECT key,rev,content,source,evidence
+        FROM ledger_memory WHERE status='active' AND (expires IS NULL OR expires>?)
+        AND (? IS NULL OR key>?) ORDER BY key,rev DESC LIMIT ?""", (now(), after, after, limit+1)))
+    for key, revision, content, source, evidence in records[:limit]:
+        lines.extend(("", f"- `{key}` (revision {revision}) {markdown_text(content)}",
+                      f"  Source {memory_reference(source)} · Evidence {memory_reference(evidence)}"))
+    if not records:
         lines.extend(("", "No active records."))
+    if len(records) > limit:
+        lines.extend(("", f"Next page: memory index --after {records[limit-1]['key']}"))
     return "\n".join(lines)
 
 
@@ -355,14 +450,18 @@ def memory(db, args, bot):
     quiet = getattr(args, "quiet", False)
     if replacement is not None and not quiet:
         raise ValueError("Replacing reviewed memory requires --quiet")
+    if args.action == "add" and args.pin and (args.category != "fact" or args.confidence != "high"):
+        raise ValueError("Pinning requires a high-confidence fact")
     if quiet:
         manifest = json.loads((bot / "bot.json").read_text(encoding="utf-8"))
         if not quiet_memory_approved(manifest):
             raise ValueError("Quiet memory requires memory.quiet to be approved in bot.json")
-        if args.action == "add" and args.category not in {"preference", "fact", "lesson"}:
-            raise ValueError("Quiet memory captures preferences, facts and lessons")
     if args.action == "preferences":
         return preferences(db)
+    if args.action == "index":
+        return memory_index(db, limit=args.limit, after=args.after)
+    if args.action == "search":
+        return memory_search(db, args.query, args.category, args.limit)
     if args.action == "list":
         return [dict(r) for r in db.execute("""SELECT * FROM ledger_memory
             WHERE (? OR status!='archived') AND (? IS NULL OR key=?) ORDER BY key,rev DESC LIMIT 100""",
@@ -389,8 +488,9 @@ def memory(db, args, bot):
                 row["status"] == "active" and row["supersedes"] == replacement and row["rev"] == latest
             ):
                 continue
-            if (row["content"], row["category"], row["source"], row["evidence"], row["confidence"], row["expires"]) == (
-                    args.content, args.category, args.source, args.evidence, args.confidence, args.expires):
+            if (row["content"], row["category"], row["source"], row["evidence"], row["confidence"],
+                    row["expires"], row["pinned"]) == (
+                    args.content, args.category, args.source, args.evidence, args.confidence, args.expires, args.pin):
                 return dict(row)
         if replacement is not None:
             if replacement != latest or not current:
@@ -398,20 +498,30 @@ def memory(db, args, bot):
             supersedes = latest
             archived = current
             conflict = False
+            incumbent = None
         else:
+            incumbent = next((row for row in current if row["status"] == "active"
+                              and row["category"] == "preference"), None)
             archived = [row for row in current if row["content"] == args.content]
+            if incumbent is not None:
+                conflict = (incumbent["content"] != args.content or args.category != "preference"
+                            or (incumbent["source"] == "operator" and args.source != "operator"))
+                if conflict:
+                    archived = []
+            else:
+                conflict = any(row["content"] != args.content for row in current)
             supersedes = max((row["rev"] for row in archived), default=None)
-            conflict = any(row["content"] != args.content for row in current)
         for row in archived:
             db.execute("UPDATE ledger_memory SET status='archived' WHERE key=? AND rev=?", (args.key, row["rev"]))
-        if conflict:
+        if conflict and incumbent is None:
             db.execute("UPDATE ledger_memory SET status='disputed' WHERE key=? AND status!='archived'", (args.key,))
         data = dict(key=args.key, rev=latest+1, content=args.content, category=args.category, source=args.source,
                     evidence=args.evidence, observed=stamp, verified=stamp, confidence=args.confidence,
-                    expires=args.expires, status="disputed" if conflict else "active", supersedes=supersedes)
+                    expires=args.expires, status="disputed" if conflict else "active",
+                    supersedes=supersedes, pinned=int(args.pin))
     db.execute("""INSERT INTO ledger_memory(key,rev,content,category,source,evidence,observed,verified,
-               confidence,expires,status,supersedes) VALUES(:key,:rev,:content,:category,:source,:evidence,
-               :observed,:verified,:confidence,:expires,:status,:supersedes)""", data)
+               confidence,expires,status,supersedes,pinned) VALUES(:key,:rev,:content,:category,:source,:evidence,
+               :observed,:verified,:confidence,:expires,:status,:supersedes,:pinned)""", data)
     return data
 
 

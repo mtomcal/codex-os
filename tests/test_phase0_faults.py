@@ -104,13 +104,8 @@ class Phase2PreferenceConflict(DisposableFleet):
         self.assertEqual([(row["rev"], row["content"]) for row in self.history],
                          [(2, "Rich text"), (1, "Plain text")])
         self.recalled = self.cli("memory", "preferences")
-        self.recovered = self.cli("state", "recover", "--chat", CHAT)["preferences"]
+        self.recovered = self.cli("state", "recover", "--chat", CHAT)["working_memory"]["preferences"]
 
-    def test_reproduces_conflicting_preference_disappearing_from_recall(self):
-        self.assertEqual([row["status"] for row in self.history], ["disputed", "disputed"])
-        self.assertEqual((self.recalled, self.recovered), ([], []))
-
-    @unittest.expectedFailure
     def test_phase2_unresolved_conflict_preserves_the_previous_preference(self):
         self.assertEqual(
             [[(row["key"], row["rev"], row["content"]) for row in rows]

@@ -106,9 +106,10 @@ def memory(r):
             [["Wednesday", "operator", "fixture-1", "high", "preference"]],
             [[row[k] for k in ("content", "source", "evidence", "confidence", "category")] for row in reload])
     r.check("Chief's private CLI view excludes lab memory", [], r.cli("memory", "list", bot=CHIEF))
-    r.cli("memory", "add", "review-window", "Thursday", "--source", "operator", "--evidence", "fixture-2")
+    r.cli("memory", "add", "review-window", "Thursday", "--source", "operator", "--evidence", "fixture-2",
+          "--category", "preference")
     rows = r.cli("memory", "list", "--key", "review-window")
-    r.check("Contradictory claims remain inspectable", [["Thursday", "disputed"], ["Wednesday", "disputed"]],
+    r.check("Contradictory claims remain inspectable", [["Thursday", "disputed"], ["Wednesday", "active"]],
             [[row["content"], row["status"]] for row in rows])
     r.cli("memory", "resolve", "review-window", "2", "--latest", "1", "--source", "operator", "--evidence", "stale review",
           rejected="revision conflict")

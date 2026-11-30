@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -45,6 +46,8 @@ class StorageTests(unittest.TestCase):
             for ancestor in bot.parents:
                 self.assertNotEqual((ancestor / "AGENTS.md").resolve(), ROOT / "AGENTS.md")
         self.assertTrue((self.chief / "AGENTS.md").is_file())
+        self.assertEqual(list(self.home.glob("bots/*/memory")), [])
+        self.assertFalse((self.home / "shared/memory").exists())
         result = json.loads(self.cli("status", cwd=self.specialist,
                                      script="../../codexos.py", location=None))
         self.assertEqual(result["bot"], "eval-monitor")
@@ -86,9 +89,9 @@ class StorageTests(unittest.TestCase):
     def test_readers_finish_before_writers_release_the_lock(self):
         self.seed_databases()
         with closing(sqlite3.connect(self.agent)) as agent, closing(sqlite3.connect(self.mailbox)) as mailbox:
-            for db in (agent, mailbox):
+            for db, version in ((agent, 2), (mailbox, 1)):
                 self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
                 db.execute("BEGIN IMMEDIATE")
             agent.execute("UPDATE ledger_memory SET content='uncommitted'")
             mailbox.execute("UPDATE assignments SET objective='uncommitted'")
@@ -98,6 +101,91 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(json.loads(self.cli("briefing"))["period"], "day")
             self.assertEqual(json.loads(self.cli("mailbox", "list"))[0]["objective"], "Review a fixture")
 
+    def test_memory_search_and_index_pagination(self):
+        def search(query, *args):
+            return json.loads(self.cli("memory", "search", query, *args))
+
+        self.assertEqual(search("fixture"), [])
+        self.assertFalse(self.agent.exists())
+        for key, content, category in (
+            ("proof", "Mosaic coverage", "fact"),
+            ("retrospective", "Mosaic fixture", "lesson"),
+            ("approval", "Mosaic authorization", "decision"),
+            ("rollout", "Mosaic deployment", "episode"),
+        ):
+            record = json.loads(self.cli("memory", "add", key, content, "--category", category,
+                                         "--quiet", "--source", "fixture", "--evidence", "fixture receipt"))
+            self.assertEqual(record["status"], "active")
+            self.assertEqual([row["key"] for row in search(content.split()[1])], [key])
+        self.assertEqual([row["key"] for row in search('("Mosaic")! *', "--category", "lesson")],
+                         ["retrospective"])
+        self.assertEqual(search('():"*+-'), [])
+        for count in range(52):
+            self.cli("memory", "add", f"record-{count:03}", "Mosaic pagination",
+                     "--source", "fixture", "--evidence", "fixture receipt")
+        self.assertEqual(len(search("mosaic")), 10)
+        self.assertEqual(len(search("mosaic", "--limit", "25")), 25)
+        first = self.cli("memory", "index")
+        cursor, = re.findall(r"^Next page: memory index --after (.+)$", first, re.M)
+        def keys(page):
+            return re.findall(r"^- `([^`]+)`", page, re.M)
+
+        second = self.cli("memory", "index", "--after", cursor)
+        self.assertEqual(len(keys(first)), 50)
+        self.assertEqual(keys(first)[-1], cursor)
+        self.assertEqual(len(keys(second)), 6)
+        self.assertEqual(len(set(keys(first) + keys(second))), 56)
+        self.assertNotIn("Next page", second)
+
+    def test_version_one_migration_and_fts_triggers(self):
+        manifest_path = self.chief / "bot.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["setup"] = {"preferences": ["Use plain language"]}
+        manifest_path.write_text(json.dumps(manifest))
+        with sqlite3.connect(self.agent) as db:
+            db.execute("""CREATE TABLE ledger_memory(
+                key TEXT, rev INTEGER, content TEXT, category TEXT, source TEXT, evidence TEXT,
+                observed INTEGER, verified INTEGER, confidence TEXT, expires INTEGER, status TEXT,
+                supersedes INTEGER, PRIMARY KEY(key,rev))""")
+            rows = [("history", 1, "Zircon document", "fact", "active"),
+                    ("format", 1, "Use bullets", "preference", "disputed"),
+                    ("format", 2, "Use tables", "preference", "disputed"),
+                    ("mixed", 1, "Review on Friday", "fact", "disputed"),
+                    ("mixed", 2, "Use Monday", "preference", "disputed")]
+            db.executemany("""INSERT INTO ledger_memory
+                VALUES(?,?,?,?,'operator','fixture evidence',100,100,'high',NULL,?,NULL)""", rows)
+            db.execute("PRAGMA user_version = 1")
+
+        def search(query):
+            return [row["key"] for row in json.loads(self.cli("memory", "search", query))]
+
+        self.assertEqual(search("zircon"), ["history"])
+        prefs = {row["key"]: row for row in json.loads(self.cli("memory", "preferences"))}
+        self.assertNotIn("format", prefs)
+        self.assertNotIn("mixed", prefs)
+        for key in ("format", "mixed"):
+            history = json.loads(self.cli("memory", "list", "--all", "--key", key))
+            self.assertEqual([(row["rev"], row["status"]) for row in history], [(2, "disputed"), (1, "disputed")])
+        self.cli("memory", "resolve", "format", "1", "--latest", "2", "--source", "operator",
+                 "--evidence", "Confirmed legacy choice")
+        self.assertEqual(prefs["setup-preference-1"]["content"], "Use plain language")
+        with closing(sqlite3.connect(self.agent)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            with db:
+                db.execute("UPDATE ledger_memory SET content='Obsidian document' WHERE key='history'")
+        self.assertEqual(search("zircon"), [])
+        self.assertEqual(search("obsidian"), ["history"])
+        with closing(sqlite3.connect(self.agent)) as db, db:
+            db.execute("DELETE FROM ledger_memory WHERE key='history'")
+            self.assertEqual(db.execute("SELECT count(*) FROM ledger_memory_fts WHERE content MATCH 'obsidian'").fetchone()[0], 0)
+        self.assertEqual(search("obsidian"), [])
+        self.cli("memory", "add", "setup-preference-1", "Use diagrams", "--category", "preference",
+                 "--source", "operator", "--evidence", "Confirmed correction", "--quiet", "--replace", "1")
+        self.cli("init")
+        current = {row["key"]: row for row in json.loads(self.cli("memory", "preferences"))}
+        self.assertEqual(current["setup-preference-1"]["content"], "Use diagrams")
+        self.assertEqual(current["format"]["content"], "Use bullets")
+
     def test_migration_preserves_existing_state(self):
         self.seed_databases()
         for path in (self.agent, self.mailbox):
@@ -106,10 +194,10 @@ class StorageTests(unittest.TestCase):
                 db.execute("PRAGMA user_version = 0")
         self.assertIn("Use plain text", self.cli("memory", "preferences"))
         self.assertEqual(json.loads(self.cli("mailbox", "list"))[0]["key"], "sample")
-        for path in (self.agent, self.mailbox):
+        for path, version in ((self.agent, 2), (self.mailbox, 1)):
             with closing(sqlite3.connect(path)) as db:
                 self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
 
 
 if __name__ == "__main__":

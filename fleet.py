@@ -8,12 +8,17 @@ import re
 import shutil
 import tempfile
 
+import briefing_gate
+import dispatch
+import ledger
+import monitor
 import scheduled
 import storage
 
 
 RUNTIME = Path(__file__).resolve().parent
 MAILBOX = Path("shared/state/mailbox.sqlite")
+MAILBOX_SCHEMA_VERSION = 1
 CHIEF = "chief-of-staff"
 DEFAULT_QUIET_MEMORY = "approved"
 SEEDS = (
@@ -32,10 +37,23 @@ CADENCE = {
     "reflect": "Daily after the end-of-day review",
     "weekly-review": "Friday near the end of the working day",
 }
-FOLDERS = (
-    "memory/facts", "memory/decisions", "memory/lessons", "memory/episodic",
-    "memory/archive", "inbox", "outbox", "state", "reports", "evidence",
-)
+FOLDERS = ("inbox", "outbox", "state", "reports", "evidence")
+
+
+def bot_database(bot):
+    folder = bot / "state"
+    database = folder / "agent.sqlite3"
+    if (folder.is_symlink() or database.is_symlink()
+            or (database.exists() and not database.is_file())):
+        raise ValueError("expected a local bot state directory and database")
+    return database
+
+
+def install_bot(db, manifest):
+    for module in (ledger, monitor, dispatch, scheduled, briefing_gate):
+        module.install(db)
+    install(db)
+    ledger.import_setup_preferences(db, (manifest.get("setup") or {}).get("preferences", []))
 
 
 def install(db):
@@ -244,7 +262,7 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
         "version": 1, "model": "gpt-6.2-sol", "id": identifier, "name": name, "mission": mission,
         "parent": parent, "lifecycle": "proposed", "primary_thread": None,
         "completion_authorization": None,
-        "memory": {"private": "memory/", "shared": "reviewed references only",
+        "memory": {"private": "SQLite ledger", "shared": "reviewed references only",
                    "quiet": DEFAULT_QUIET_MEMORY},
         "approved_sources": [], "capabilities": ["read approved local evidence", "write project reports"],
         "max_delegation_depth": int(identifier == CHIEF or (setup is not None and
@@ -268,6 +286,8 @@ def _create(root, identifier, name, mission, parent, *, setup=None, bootstrap=Fa
         for folder in FOLDERS:
             (draft / folder).mkdir(parents=True, exist_ok=True)
         (draft / "bot.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        if (manifest.get("setup") or {}).get("preferences"):
+            storage.install_schema(bot_database(draft), lambda db: install_bot(db, manifest))
         try:
             draft.rename(target)
         except OSError as exc:
@@ -290,7 +310,7 @@ def bootstrap(root):
                     raise ValueError(f"The fleet path {name} already exists. Choose a separate fleet directory")
     for folder in ("work", "results"):
         (root / folder).mkdir(exist_ok=True)
-    for folder in ("memory", "workloads", "tasks", "events", "reports", "state"):
+    for folder in ("workloads", "tasks", "events", "reports", "state"):
         (root / "shared" / folder).mkdir(parents=True, exist_ok=True)
     seeds = [_create(root, *seed, bootstrap=True) for seed in SEEDS]
     for project in (root / "bots").iterdir():
@@ -298,6 +318,10 @@ def bootstrap(root):
             continue
         for folder in FOLDERS:
             (project / folder).mkdir(parents=True, exist_ok=True)
+        manifest = _record(project)
+        database = bot_database(project)
+        if database.exists() or (manifest.get("setup") or {}).get("preferences"):
+            storage.install_schema(database, lambda db: install_bot(db, manifest))
         for name in ("MEMORY.md", "USER.md"):
             if not (project / name).exists():
                 contents = (RUNTIME / "templates" / "persistent-bot" / name).read_bytes()
@@ -490,7 +514,8 @@ def _mailbox(args, root, bot):
     listing = args.mail_action == "list"
     if listing and not filename.exists():
         return []
-    with storage.connect(filename, install_mailbox, write=not listing) as connection:
+    with storage.connect(filename, install_mailbox, write=not listing,
+                         version=MAILBOX_SCHEMA_VERSION) as connection:
         if listing:
             rows = connection.execute("""SELECT * FROM assignments WHERE sender=? OR recipient=?
                 ORDER BY created_at DESC, key LIMIT 100 OFFSET ?""", (sender, sender, max(0, args.offset)))
@@ -519,7 +544,7 @@ def deliveries(db, root, bot):
     mailbox = root / MAILBOX
     if not mailbox.is_file():
         return []
-    with storage.connect(mailbox, install_mailbox):
+    with storage.connect(mailbox, install_mailbox, version=MAILBOX_SCHEMA_VERSION):
         # Attach read-only so the cursor and selected keys can be joined in one bounded query.
         db.execute("ATTACH DATABASE ? AS shared_mail", (mailbox.as_uri() + "?mode=ro",))
         rows = [dict(row) for row in db.execute("""SELECT a.key,a.sender,a.recipient,a.objective,a.evidence

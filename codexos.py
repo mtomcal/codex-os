@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run one bounded operation inside a Codex bot project."""
 import argparse
-from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -56,8 +55,8 @@ def recover(db, args, bot):
     if (bot / "bot.json").is_symlink():
         raise ValueError("Restore the local bot file bot.json")
     manifest = fleet._record(bot)
-    state = scheduled.primary_state(db, args, manifest)
-    startup = {name: read(name) for name in ("SOUL.md", "USER.md", "MEMORY.md")}
+    state = scheduled.primary_state(db, args, manifest, include_work=False)
+    startup = {name: read(name) for name in ("SOUL.md", "AGENTS.md")}
     routine = None
     if args.routine:
         filename = f"routines/{args.routine}.md"
@@ -79,14 +78,12 @@ def recover(db, args, bot):
     if ledger.quiet_memory_approved(manifest):
         quiet_memory = ("Save durable preferences, verified facts and corrections, and verified lessons as soon as supported "
                         "during the current turn. Follow the same-turn private memory workflow in "
-                        "../../docs/ledger.md#save-private-memory-during-an-ordinary-turn.")
-    return {"bot": manifest, "startup": startup, "preferences": ledger.preferences(db),
+                        ".agents/skills/consolidate-memory/SKILL.md. For projects with the original reflection-only skill, "
+                        "use ../../docs/ledger.md#save-private-memory-during-an-ordinary-turn.")
+    if "preferences" in (manifest.get("setup") or {}):
+        del manifest["setup"]["preferences"]
+    return {"bot": manifest, "startup": startup, "working_memory": ledger.working_memory(db),
             "quiet_memory": quiet_memory, "routine": routine, "schedule": schedule, **state}
-
-
-def install(db):
-    for module in (ledger, monitor, dispatch, scheduled, fleet, briefing_gate):
-        module.install(db)
 
 
 def read_only(args):
@@ -96,7 +93,7 @@ def read_only(args):
     if command == "briefing":
         return not args.pending and args.delivered is None
     if command == "memory":
-        return args.action in {"preferences", "list", "index"}
+        return args.action in {"preferences", "list", "index", "search"}
     if command == "evidence":
         return args.action == "resolve"
     if command in ledger.STATES:
@@ -152,16 +149,16 @@ def main(argv=None, root=None):
     bot = select_bot(root, args.bot)
     if args.command in {"mailbox", "create-bot", "fleet-list"}:
         return fleet.run(None, args, root, bot)
-    folder = bot / "state"
-    database = folder / "agent.sqlite3"
-    if (folder.is_symlink() or database.is_symlink()
-            or (database.exists() and not database.is_file())):
-        raise ValueError("expected a local bot state directory and database")
-    if args.command == "memory" and args.action == "index":
-        if not database.exists():
-            return ledger.memory_index()
-        with closing(storage.open_database(database, "ro")) as db:
-            return ledger.memory_index(db)
+    database = fleet.bot_database(bot)
+
+    def install(db):
+        fleet.install_bot(db, fleet._record(bot))
+
+    if args.command == "memory" and not database.exists():
+        if args.action == "index":
+            return ledger.memory_index(limit=args.limit, after=args.after)
+        if args.action == "search":
+            return ledger.memory_search(None, args.query, args.category, args.limit)
     if args.command == "state" and args.operation in {"recover", "snapshot"}:
         with storage.connect(database, install) as db:
             result = (recover(db, args, bot) if args.operation == "recover"

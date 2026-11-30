@@ -243,7 +243,7 @@ def current_revision(db):
     return db.execute("SELECT coalesce(max(revision),0) FROM schedule_updates").fetchone()[0]
 
 
-def primary_state(db, args, manifest):
+def primary_state(db, args, manifest, *, include_work=True):
     if not THREAD.fullmatch(args.chat) or args.chat != manifest.get("primary_thread"):
         raise ValueError("Use the registered primary chat")
     current = current_revision(db)
@@ -268,7 +268,8 @@ def primary_state(db, args, manifest):
         FROM schedule_occurrences ORDER BY state='review' DESC,changed DESC,id LIMIT 20""")]
     attempts = attempt_history(db, None)
     return {"revision": current, "acknowledged": acknowledged, "pending": changes, "next_after": cursor,
-            "occurrences": occurrences, "attempts": attempts, **ledger.summary(db)}
+            "occurrences": occurrences, "attempts": attempts,
+            **(ledger.summary(db) if include_work else {})}
 
 
 def record_observation(db, args, snapshot):
