@@ -1,16 +1,21 @@
-"""Check naming diagnostics against Git-tracked files and the real checkout."""
+"""Check quality diagnostics against Git-tracked files and the real checkout."""
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-from quality import check_non_durable_ids, find_non_durable_ids
+from quality import (
+    check_cyclomatic_complexity,
+    check_non_durable_ids,
+    check_source_file_sizes,
+    find_non_durable_ids,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class NonDurableIdsTest(unittest.TestCase):
+class TrackedFixtureTest(unittest.TestCase):
     def tracked_fixture(self, files):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -23,6 +28,8 @@ class NonDurableIdsTest(unittest.TestCase):
         subprocess.run(["git", "add", "--force", "--", "."], cwd=root, check=True)
         return root
 
+
+class NonDurableIdsTest(TrackedFixtureTest):
     def test_tracked_paths_report_each_id_including_parent_directories(self):
         root = self.tracked_fixture({
             "formal/phase-1.tla": "",
@@ -118,4 +125,103 @@ class NonDurableIdsTest(unittest.TestCase):
     @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
     def test_real_checkout_uses_durable_names(self):
         diagnostics = check_non_durable_ids(ROOT)
+        self.assertEqual(diagnostics, [], "\n".join(diagnostics))
+
+
+class SourceQualityTest(TrackedFixtureTest):
+    def test_line_cap_reports_tracked_source_paths_and_counts(self):
+        root = self.tracked_fixture({
+            "scripts/tasks.sh": "# comment\r\n" * 1001,
+            "lib/tasks.js": "// comment\n" * 1000 + "// final line",
+            "lib/tasks.py": "# comment\n" * 1001,
+            "lib/at_limit.py": "\n" * 1000,
+            "lib/clean.py": "pass\n",
+            "docs/notes.md": "\n" * 1001,
+            "vendor/node_modules/tasks.js": "\n" * 1001,
+        })
+        (root / "untracked.js").write_text("\n" * 1001)
+
+        self.assertEqual(check_source_file_sizes(root), [
+            "lib/tasks.js has 1001 lines (max 1000)",
+            "lib/tasks.py has 1001 lines (max 1000)",
+            "scripts/tasks.sh has 1001 lines (max 1000)",
+        ])
+
+    def test_python_complexity_counts_decisions_in_each_function(self):
+        branches = "        if a: pass\n"
+        source = (
+            "def outer(a):\n"
+            "    if a: pass\n"
+            "    async def review(a, b, c):\n"
+            "        if a: pass\n"
+            "        value = b if a else c\n"
+            "        for item in a: pass\n"
+            "        async for item in b: pass\n"
+            "        while c: break\n"
+            "        try: pass\n"
+            "        except ValueError: pass\n"
+            "        match a:\n"
+            "            case 1: pass\n"
+            "            case _: pass\n"
+            "        with b: pass\n"
+            "        assert c\n"
+            "        return [x for x in a if x for y in b if a and b and c]\n"
+        )
+        root = self.tracked_fixture({
+            "clean.py": source.replace("        return", branches * 45 + "        return"),
+            "review.py": source.replace("        return", branches * 46 + "        return"),
+        })
+        (root / "untracked.py").write_text("def untracked(a):\n" + branches * 60)
+
+        self.assertEqual(check_cyclomatic_complexity(root), [
+            "review.py:3 review has complexity 61 (max 60)",
+        ])
+
+    def test_javascript_complexity_counts_decisions_in_each_function(self):
+        branches = "if (a) {}\n"
+        source = (
+            "function outer(a) {\n"
+            "    if (a) {}\n"
+            "    function review(a = 1) {\n"
+            "        const literal = /if|catch|[?]/; // if (a && b) {}\n"
+            "        const text = `if (a) ${a ? 'yes' : 'no'}`;\n"
+            "        if (a && b || c) {}\n"
+            "        const value = a ?? b;\n"
+            "        for (;;) break;\n"
+            "        for (const key in a) {}\n"
+            "        for (const item of a) {}\n"
+            "        while (a) break;\n"
+            "        do {} while (a);\n"
+            "        try {} catch {}\n"
+            "        a?.fetch?.();\n"
+            "        a &&= b; b ||= c; c ??= a;\n"
+            "        switch (a) { case 1: break; case 2: break; default: break; }\n"
+        )
+        root = self.tracked_fixture({
+            "clean.js": source + branches * 40 + "}\n}\n",
+            "module.js": "export " + source + branches * 41 + "}\n}\n",
+            "callbacks.js": "run(\n    () => {\n" + branches * 60 + "});\n",
+            "common.js": "if (module) return;\n",
+            "methods.js": 'const obj = {\n    "verify"() {\n' + branches * 60 + "}};\n",
+            "node_modules/ignored.js": "function ignored(a) {\n" + branches * 60 + "}\n",
+        })
+        (root / "untracked.js").write_text("function untracked(a) {\n" + branches * 60 + "}\n")
+
+        self.assertEqual(check_cyclomatic_complexity(root), [
+            "callbacks.js:2 anonymous function has complexity 61 (max 60)",
+            "methods.js:2 verify has complexity 61 (max 60)",
+            "module.js:3 review has complexity 61 (max 60)",
+        ])
+
+    def test_unparseable_tracked_source_fails(self):
+        root = self.tracked_fixture({"broken.js": "function {", "broken.py": "def \n"})
+
+        self.assertEqual(check_cyclomatic_complexity(root), [
+            "broken.js: cannot measure complexity: Unexpected token (1:9)",
+            "broken.py: cannot measure complexity: invalid syntax (line 1)",
+        ])
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
+    def test_real_checkout_stays_within_source_limits(self):
+        diagnostics = check_source_file_sizes(ROOT) + check_cyclomatic_complexity(ROOT)
         self.assertEqual(diagnostics, [], "\n".join(diagnostics))
