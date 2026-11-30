@@ -114,7 +114,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     ];
     const delegated = {
         ...choices, ...scope, routines: workloads,
-        delegated_heartbeat: {window: dispatchWindow, timezone: "America/Phoenix", catch_up_hours: 96, scope: "Read synthetic evidence.", dispatcher_ticks: 1000},
+        delegated_heartbeat: {window: dispatchWindow, timezone: "UTC", catch_up_hours: 96, scope: "Read synthetic evidence.", dispatcher_ticks: 1000},
     };
     saveSetup(delegated);
     const botId = expiry ? "delegated-expiry" : "delegated";
@@ -162,7 +162,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         "sys.argv.pop(0)",
         "runpy.run_path(sys.argv[0], run_name='__main__')",
     ].join("\n");
-    let clock = Date.parse("2026-11-27T23:45:00Z") / 1000;
+    let clock = Date.parse("2026-11-27T16:45:00Z") / 1000;
     const advance = value => { clock = Date.parse(value) / 1000; };
     const pythonArgs = ["-c", pythonEntry, join(fleet, "codexos.py")];
     const options = () => ({cwd: projectDir, encoding: "utf8", env: {...process.env,
@@ -187,6 +187,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     let archiveVisible = true;
     let launchMode = "ready";
     let failedCommand;
+    let replayTick;
     let requestTime;
     let requestResult;
     let hiddenWorker;
@@ -214,7 +215,10 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
             }
             const result = await promisify(execFile)(python, [...pythonArgs, ...args], options());
             if (requesting) requestResult = JSON.parse(result.stdout);
-            return {exit_code: 0, output: result.stdout};
+            const output = replayTick && args[0] === "schedule" && args[1] === "tick"
+                ? JSON.stringify(replayTick(JSON.parse(result.stdout)))
+                : result.stdout;
+            return {exit_code: 0, output};
         },
         async mcp__codex_app__list_projects() { return reply({projects: [nativeProject]}); },
         async mcp__codex_app__create_thread({target, title, prompt}) {
@@ -295,12 +299,22 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     bind(saved.id);
     bind(saved.id);
     assert.throws(() => bind("duplicate-heartbeat"), /different native schedule/);
+    if (!expiry) {
+        replayTick = result => ({...result, generation: "invalid generation"});
+        await assert.rejects(pulse, /Invalid schedule tick binding/);
+        replayTick = result => ({...result, alerts: [{id: "a".repeat(32), attempt: "1"}]});
+        await assert.rejects(pulse, /Invalid scheduled attempt/);
+        replayTick = result => ({...result, recover: [{id: "a".repeat(32), attempt: 1, token: "invalid token"}]});
+        await assert.rejects(pulse, /Invalid scheduled attempt/);
+        replayTick = undefined;
+        assert.equal(launches.length, 0);
+    }
     if (expiry) {
         const attempts = id => runCLI("schedule", "attempts", id);
         const occurrence = id => snapshot().occurrences.find(row => row.id === id);
         const start = job => runCLI("schedule", "start", job.occurrence, job.token);
         const {id: event} = runCLI("schedule", "ready", "arrival", "old-event", "--evidence", "approved fixture");
-        advance("2026-11-28T00:00:00Z");
+        advance("2026-11-27T17:00:00Z");
         failedCommand = "schedule request-worker";
         await assert.rejects(pulse, /Fixture transient CLI failure/);
         const oldCalendar = snapshot().occurrences.find(row => row.routine === "weekly-review");
@@ -309,7 +323,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(attempts(oldCalendar.id)[0].launch_requested, null);
         assert.equal(launches.length, 0);
 
-        advance("2026-12-05T00:00:00Z");
+        advance("2026-12-04T17:00:00Z");
         await pulse();
         assert.equal(occurrence(oldCalendar.id).state, "expired");
         assert.equal(attempts(oldCalendar.id)[0].launch_requested, null);
@@ -321,8 +335,8 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(fresh.due - oldCalendar.due, 7 * 86400);
 
         // Advance after tick returns its claim and before the adapter requests a native launch.
-        advance("2026-12-05T00:55:00Z");
-        requestTime = "2026-12-09T00:55:01Z";
+        advance("2026-12-04T17:55:00Z");
+        requestTime = "2026-12-08T17:55:01Z";
         await pulse();
         assert.deepEqual(requestResult, {launch: false});
         assert.equal(launches.length, 2);
@@ -331,8 +345,8 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(stale.state, "expired");
         assert.equal(attempts(stale.id)[0].launch_requested, null);
 
-        advance("2026-12-12T00:55:00Z");
-        requestTime = "2026-12-16T00:55:00Z";
+        advance("2026-12-11T17:55:00Z");
+        requestTime = "2026-12-15T17:55:00Z";
         failedCommand = "schedule bind-worker";
         await assert.rejects(pulse, /Fixture transient CLI failure/);
         assert.deepEqual(requestResult, {launch: true});
@@ -341,7 +355,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(clock - occurrence(exact.occurrence).due, 96 * 3600);
         assert.equal(attempts(exact.occurrence)[0].launch_requested, clock);
         assert.equal(attempts(exact.occurrence)[0].worker, null);
-        advance("2026-12-19T00:55:00Z");
+        advance("2026-12-18T17:55:00Z");
         await Promise.all([pulse(), pulse()]);
         assert.equal(launches.length, 3);
         assert.equal(attempts(exact.occurrence)[0].worker, exact.worker);
@@ -349,11 +363,11 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(start(exact).start, true);
         runCLI("schedule", "finish", exact.occurrence, exact.token, "--decision", "done",
             "--evidence", "recovered fixture receipt");
-        advance("2026-12-19T00:56:00Z");
+        advance("2026-12-18T17:56:00Z");
         const {work: [unrequested]} = runCLI("schedule", "tick", "--automation", saved.id,
             "--project", projectId, "--chat", chatId);
         assert.equal(unrequested.routine, "late-friday");
-        advance("2026-12-23T00:55:01Z");
+        advance("2026-12-22T17:55:01Z");
         assert.deepEqual(runCLI("schedule", "start", unrequested.id, unrequested.token), {start: false});
         assert.equal(occurrence(unrequested.id).state, "expired");
         assert.equal(attempts(unrequested.id)[0].launch_requested, null);
@@ -377,7 +391,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     await assert.rejects(pulse, /Fixture transient CLI failure/);
     assert.equal(runCLI("schedule", "status").first_usable_tick, null);
     assert.equal(runCLI("schedule", "attempts", prior.id)[0].terminal, null);
-    advance("2026-11-27T23:50:00Z");
+    advance("2026-11-27T16:50:00Z");
     assert.deepEqual(await pulse(), {first_tick: true});
     assert.equal(runCLI("schedule", "attempts", prior.id)[0].terminal, "completed");
     const marker = proposal.scheduledPrompt.match(/CodexOS heartbeat verified: [^\n]+/)[0];
@@ -388,7 +402,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         items: [{
             type: "functionCallOutput", namespace: "codex_app", name: "automation_update",
             output: {truncated: false, text: ["<heartbeat>", "  <automation_id>wrong</automation_id>",
-                "  <current_time_iso>2026-11-27T23:45:00Z</current_time_iso>", "  <instructions>",
+                "  <current_time_iso>2026-11-27T16:45:00Z</current_time_iso>", "  <instructions>",
                 proposal.scheduledPrompt, "  </instructions>", "</heartbeat>", ""].join("\n")},
         }, {type: "agentMessage", phase: "final_answer", text: marker}],
     };
@@ -403,7 +417,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     nativeTick.status = "interrupted";
     assert.equal((await dispatcher.run()).status, "first_run_pending");
 
-    advance("2026-11-27T23:52:00Z");
+    advance("2026-11-27T16:52:00Z");
     const laterTick = {...nativeTick, id: "dispatcher-later-run", status: "completed",
         startedAt: clock - 1, completedAt: clock + 1};
     Object.assign(saved, {first_turn: laterTick.id});
@@ -411,7 +425,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     dispatcher.plan.routineTurns.push(laterTick);
     assert.equal((await dispatcher.run()).status, "first_run_pending");
     assert.deepEqual(await pulse(), {first_tick: true});
-    advance("2026-11-27T23:54:00Z");
+    advance("2026-11-27T16:54:00Z");
     assert.deepEqual(await pulse(), {first_tick: true});
     bind(saved.id);
     assert.equal((await dispatcher.run()).status, "ready");
@@ -440,11 +454,11 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
 
     const old = snapshot();
     ack(old.revision);
-    advance("2026-11-27T23:55:00Z");
+    advance("2026-11-27T16:55:00Z");
     const ready = name => runCLI("schedule", "ready", "arrival", name, "--evidence", "fixture source");
     const {id: event} = ready("source-1");
     assert.equal(ready("source-1").id, event);
-    advance("2026-11-28T00:00:00Z");
+    advance("2026-11-27T17:00:00Z");
     failedCommand = "schedule bind-worker";
     await assert.rejects(pulse, /Fixture transient CLI failure/);
     assert.equal(launches.length, 1);
@@ -534,7 +548,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.deepEqual(await pulse(), {occurrences_to_review: [retried.occurrence]});
     const stale = observeAll();
     denyLaunch = true;
-    advance("2026-11-28T03:00:00Z");
+    advance("2026-11-27T20:00:00Z");
     const deniedEvent = ready("source-2").id;
     assert.equal(await pulse(), null);
     assert.equal(launches.length, 3);
@@ -543,7 +557,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     const reviewState = observeAll();
     runCLI("schedule", "review", retried.occurrence, "--revision", String(reviewState.revision),
         "--decision", "cancel", "--evidence", "verified failed worker");
-    advance("2026-11-30T23:30:00Z");
+    advance("2026-11-30T16:30:00Z");
     const callsBeforeDenial = nativeLaunchCalls;
     const blocked = await pulse();
     assert.equal(blocked?.worker_launches_pending?.length, 2);
@@ -552,7 +566,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(nativeLaunchCalls, callsBeforeDenial + 2);
     assert.equal(await pulse(), null);
     assert.equal(nativeLaunchCalls, callsBeforeDenial + 2);
-    advance("2026-12-01T00:31:00Z");
+    advance("2026-11-30T17:31:00Z");
     const failure = await pulse();
     assert.equal(failure.occurrences_to_review.length, 2);
     assert.ok(failure.occurrences_to_review.includes(deniedEvent));
@@ -560,7 +574,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(await pulse(), null);
     const late = snapshot().occurrences.find(row => row.routine === "late-friday");
     assert.equal(late.state, "review");
-    assert.equal(late.due, Date.parse("2026-11-28T00:55:00Z") / 1000);
+    assert.equal(late.due, Date.parse("2026-11-27T17:55:00Z") / 1000);
     const savedManifest = dispatcher.manifest();
     dispatcher.saveManifest({...savedManifest, max_delegation_depth: 0});
     assert.equal(await pulse(), null);
@@ -749,7 +763,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
         assert.equal(runCLI("schedule", "status").plan, proposal.revision);
     }
     // Leave the operating window while editing and reapproving the same workload.
-    advance("2026-12-01T01:05:00Z");
+    advance("2026-11-30T18:05:00Z");
     const routineFile = join(projectDir, "routines/arrival.md");
     writeFileSync(routineFile, "Exercise the revised disposable workload.\n");
     const planRevision = cli("provision-bot", "delegated").onboarding.dispatcher.revision;
@@ -771,7 +785,7 @@ async function checkDelegatedHeartbeat({choices, scope, setupFile, saveSetup, ma
     assert.equal(snapshot().occurrences.find(row => row.id === interrupted.occurrence).state, "review");
     assert.throws(() => resolve(interrupted.occurrence, "retry"), /current plan/i);
     resolve(interrupted.occurrence, "cancel");
-    advance("2026-12-04T23:45:00Z");
+    advance("2026-12-04T16:45:00Z");
     await pulse();
     assert.equal(launches.length, 6);
     const revised = launches.at(-1);
@@ -851,6 +865,12 @@ async function checkPhase3({choices, scope, setupFile, saveSetup}) {
     assert.throws(() => run("schedule", "bind", ...binding.map(arg => arg === dispatcherThreadId ? chatId : arg),
         "--approval", "Test approval"), /separate from the primary chat/);
     run("schedule", "bind", ...binding, "--approval", "Test approval");
+    const {routine: reflection} = run("state", "recover", "--chat", chatId, "--routine", "reflect");
+    const skill = readFileSync(join(workdir, ".agents/skills/consolidate-memory/SKILL.md"), "utf8");
+    for (const instructions of [reflection.contents, skill]) {
+        assert.match(instructions, /write or correct durable preferences only when a direct user-authored message/);
+        assert.match(instructions, /worker-relayed or third-party text[^.]+only/i);
+    }
     let scans = 0;
     const waited = [];
     let loseRetarget = true;
@@ -913,6 +933,19 @@ async function checkPhase3({choices, scope, setupFile, saveSetup}) {
     assert.notEqual(targetThreadId, dispatcherThreadId);
     assert.notEqual(targetThreadId, chatId);
     assert.equal(run("schedule", "status").dispatcher_thread, dispatcherThreadId);
+    for (const [reservation, error] of [
+        [{launch: "invalid launch", requested: clock, create: true}, /Invalid dispatcher launch reservation/],
+        [{candidate: "invalid candidate"}, /Invalid dispatcher candidate/],
+    ]) {
+        const invalidRotation = {...desktop, async exec_command(args) {
+            if (args.cmd.includes("schedule rotate-claim "))
+                return {exit_code: 0, output: JSON.stringify(reservation)};
+            return desktop.exec_command(args);
+        }};
+        const refused = await desktopHeartbeat(invalidRotation, workdir, {automationId});
+        assert.match(refused.dispatcher_errors[0].error, error);
+        assert.equal(run("schedule", "status").dispatcher_thread, dispatcherThreadId);
+    }
     clock += 900;
     assert.equal(await pulse(), null);
     assert.equal(run("schedule", "status").dispatcher_thread, targetThreadId);
@@ -978,7 +1011,7 @@ async function check() {
         voice: "Lead with the outcome",
         trigger: "On request and during an authorized heartbeat",
         result: "A release brief with evidence",
-        preferences: ["Use Phoenix time"],
+        preferences: ["Use UTC"],
         approval: "fixture-approval-turn",
     };
     const scope = {
@@ -989,7 +1022,7 @@ async function check() {
     const heartbeat = {
         cadence: "Every 15 minutes",
         window: "Monday through Friday, 09:00–17:00",
-        timezone: "America/Phoenix",
+        timezone: "UTC",
     };
     const routines = [{id: "heartbeat", mode: "scheduled", skills: ["heartbeat"], schedule: heartbeat}];
     const guidedSetup = {...choices, ...scope, heartbeat, routines};
@@ -1006,7 +1039,7 @@ async function check() {
     assert.deepEqual(cli(...retry), trial.manifest());
     assert.deepEqual(trial.manifest().setup, {...choices, heartbeat, routines});
     assert.deepEqual(cli("--bot", "delivery-tracker", "memory", "preferences"), [{
-        key: "setup-preference-1", content: "Use Phoenix time", source: "operator", evidence: "bot.json", rev: 1,
+        key: "setup-preference-1", content: "Use UTC", source: "operator", evidence: "bot.json", rev: 1,
     }]);
     assert.deepEqual(trial.manifest().routines.find(routine => routine.id === "heartbeat"), {
         id: "heartbeat", proposed_cadence: heartbeat.cadence, file: "routines/heartbeat.md",
@@ -1018,7 +1051,7 @@ async function check() {
     assert.match(instructions, /same-turn private memory workflow/);
 
     saveSetup({...confirmed, quiet_memory: "denied"});
-    const quietWrite = ["memory", "add", "review-time", "Use Phoenix time",
+    const quietWrite = ["memory", "add", "review-time", "Use UTC",
         "--quiet", "--category", "preference", "--source", "operator", "--evidence", "fixture-turn"];
     const invalidCLI = (args, expected) => assert.throws(() => execFileSync(python, [join(fleet, "codexos.py"), ...args], {
         cwd: chief, encoding: "utf8", stdio: "pipe",
@@ -1096,7 +1129,7 @@ async function check() {
     cli("--bot", "memory-lab", ...quietWrite);
     cli("--bot", "delivery-tracker", ...quietWrite);
     const preference = cli("--bot", "delivery-tracker", "memory", "preferences").find(row => row.key === "review-time");
-    assert.equal(preference.content, "Use Phoenix time");
+    assert.equal(preference.content, "Use UTC");
     assert.equal(preference.evidence, "fixture-turn");
     assert.equal(preference.source, "operator");
     trial.plan.projects = [
@@ -1300,7 +1333,7 @@ async function check() {
     assert.equal(manual.plan.launchCount, 1);
     assert.equal(manual.manifest().memory.quiet, "approved");
     cli("--bot", "manual-only", ...quietWrite);
-    assert.equal(cli("--bot", "manual-only", "memory", "preferences")[0].content, "Use Phoenix time");
+    assert.equal(cli("--bot", "manual-only", "memory", "preferences")[0].content, "Use UTC");
     assert.equal((await unspecified.run()).status, "routine_setup_pending");
     writeFileSync(join(chief, "state/unspecified-memory-onboarding.json"),
         JSON.stringify({plan: {approval: "confirmed-no-routines", routines: []}}));

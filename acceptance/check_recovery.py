@@ -104,8 +104,8 @@ class Recovery(unittest.TestCase):
         shutil.copyfile(ROOT / "heartbeat.js", fleet / "heartbeat.js")
         bot = fleet / "bots" / "briefing-test"
         chief = bot.with_name("chief-of-staff")
-        # Midnight in Phoenix on the fixture decision's due date.
-        midnight = int(datetime(2026, 1, 1, 7, tzinfo=timezone.utc).timestamp())
+        # Midnight UTC on the fixture decision's due date.
+        midnight = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
         clock = midnight
 
         def cli(*args, cwd=bot):
@@ -133,7 +133,7 @@ class Recovery(unittest.TestCase):
         setup.write_text(json.dumps({
             "audience": "Operator", "trigger": "Daily heartbeat", "result": "Local briefing",
             "approval": "Synthetic setup approval",
-            "delegated_heartbeat": {"timezone": "America/Phoenix", "scope": "Read the local evidence",
+            "delegated_heartbeat": {"timezone": "UTC", "scope": "Read the local evidence",
                                     "window": {"days": days, "start": "00:00", "end": "24:00"}},
             "routines": [{"id": "end-of-day", "mode": "scheduled", "timing": {
                 "window": {"days": days, "start": "16:45", "end": "16:46"},
@@ -150,7 +150,7 @@ class Recovery(unittest.TestCase):
 
         item = ["--title", "Fixture decision", "--objective", "Release", "--owner", "Operator",
                 "--criteria", "Approved evidence", "--next-action", "Ask for confirmation"]
-        cli("commitment", "add", "approval", *item, "--human", "yes", "--due", "2026-01-01T16:46:00-07:00")
+        cli("commitment", "add", "approval", *item, "--human", "yes", "--due", "2026-01-01T16:46:00Z")
         original = cli("briefing", "--pending")
         self.assertEqual([row["id"] for row in original["work_changes"]], ["approval"])
         self.assertEqual(original["due_decisions"], [])
@@ -199,7 +199,7 @@ class Recovery(unittest.TestCase):
 
         clock = midnight + 2 * 86400 + 16 * 3600 + 46 * 60
         overnight, = tick()
-        clock += 19 * 60  # Already tomorrow in UTC, still today in Phoenix.
+        clock = midnight + 3 * 86400 - 60  # One minute before the UTC day ends.
         self.assertEqual(tick(), [overnight])
         clock = midnight + 3 * 86400 + 9 * 3600
         result = pulse()
@@ -224,8 +224,8 @@ class Recovery(unittest.TestCase):
         shutil.copyfile(ROOT / "heartbeat.js", fleet / "heartbeat.js")
         bot = fleet / "bots" / "recovery-test"
         chief = bot.with_name("chief-of-staff")
-        # Thursday at 16:00 in Phoenix, an hour before the weekday reflection.
-        start = int(datetime(2026, 1, 1, 23, tzinfo=timezone.utc).timestamp())
+        # Thursday at 16:00 UTC, an hour before the weekday reflection.
+        start = int(datetime(2026, 1, 1, 16, tzinfo=timezone.utc).timestamp())
         day = 0
 
         def run(*args, cwd=bot):
@@ -294,7 +294,7 @@ class Recovery(unittest.TestCase):
 
         # The operator corrects the preference in the same ordinary turn. No
         # reflection, later turn, or second mutation can activate the correction.
-        evidence = "Synthetic operator correction at 16:00 Phoenix"
+        evidence = "Synthetic operator correction at 16:00 UTC"
         previous, = cli("memory", "list", "--all", "--key", "voice")
         self.assertEqual(previous["content"], initial["working_memory"]["preferences"][0]["content"])
         correction = ("memory", "add", "voice", "Use daily summaries", "--category", "preference",
